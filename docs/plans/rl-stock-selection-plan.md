@@ -295,25 +295,29 @@ No run should be silently retried, omitted, or reported from a best seed only.
 
 ### Scholarly references
 
-- Jiang, Xu, and Liang, "A Deep Reinforcement Learning Framework for the Financial Portfolio Management Problem" (2017): <https://arxiv.org/abs/1706.10059>
-- Henderson et al., "Deep Reinforcement Learning that Matters" (2018): <https://arxiv.org/abs/1709.06560>
-- Bailey et al., "The Probability of Backtest Overfitting": <https://ssrn.com/abstract=2326253>
-- Gu, Kelly, and Xiu, "Empirical Asset Pricing via Machine Learning": a useful monthly out-of-sample design reference.
-- Schulman et al., "Proximal Policy Optimization Algorithms": <https://arxiv.org/abs/1707.06347>
-- Levine et al., "Offline Reinforcement Learning: Tutorial, Review, and Perspectives": <https://arxiv.org/abs/2005.01643>
-- Agarwal et al., "Deep Reinforcement Learning at the Edge of the Statistical Precipice": <https://arxiv.org/abs/2108.13264>
-- Guo et al., "On Calibration of Modern Neural Networks": <https://arxiv.org/abs/1706.04599>
+| Reference | Relevance | PDF | Paper page |
+| --- | --- | --- | --- |
+| Jiang, Xu, and Liang, "A Deep Reinforcement Learning Framework for the Financial Portfolio Management Problem" (2017) | Portfolio-vector memory, direct portfolio optimization, and explicit transaction costs | <https://arxiv.org/pdf/1706.10059> | <https://arxiv.org/abs/1706.10059> |
+| Henderson et al., "Deep Reinforcement Learning that Matters" (2018) | Reproducibility, seed sensitivity, and statistically sound reporting | <https://arxiv.org/pdf/1709.06560> | <https://arxiv.org/abs/1709.06560> |
+| Bailey et al., "The Probability of Backtest Overfitting" | Multiple-testing risk and backtest selection bias; the download endpoint may require browser access or an SSRN session | <https://papers.ssrn.com/sol3/Delivery.cfm/SSRN_ID2326253_code1507716.pdf?abstractid=2326253> | <https://ssrn.com/abstract=2326253> |
+| Gu, Kelly, and Xiu, "Empirical Asset Pricing via Machine Learning" | Monthly out-of-sample panel design and non-linear cross-sectional return prediction | <https://www.nber.org/papers/w25398.pdf> | <https://doi.org/10.3386/w25398> |
+| Schulman et al., "Proximal Policy Optimization Algorithms" | A practical policy-gradient training algorithm for the first RL agent | <https://arxiv.org/pdf/1707.06347> | <https://arxiv.org/abs/1707.06347> |
+| Levine et al., "Offline Reinforcement Learning: Tutorial, Review, and Perspectives" | Risks of offline-policy extrapolation and distribution shift on a fixed historical path | <https://arxiv.org/pdf/2005.01643> | <https://arxiv.org/abs/2005.01643> |
+| Agarwal et al., "Deep Reinforcement Learning at the Edge of the Statistical Precipice" | Multi-seed evaluation, uncertainty intervals, and interquartile-mean reporting | <https://arxiv.org/pdf/2108.13264> | <https://arxiv.org/abs/2108.13264> |
+| Guo et al., "On Calibration of Modern Neural Networks" | Probability-calibration diagnostics for the stock-gain prediction head | <https://arxiv.org/pdf/1706.04599> | <https://arxiv.org/abs/1706.04599> |
 
 ### Reference repositories
 
-- FinRL: <https://github.com/AI4Finance-Foundation/FinRL>
-- PGPortfolio, reference implementation for Jiang et al.: <https://github.com/ZhengyaoJiang/PGPortfolio>
-- TF-Agents: <https://github.com/tensorflow/agents>
-- Stable-Baselines3: <https://github.com/DLR-RM/stable-baselines3>
-- Gymnasium: <https://github.com/Farama-Foundation/Gymnasium>
-- skfolio: <https://github.com/skfolio/skfolio>
-- Zipline Reloaded: <https://github.com/stefan-jansen/zipline-reloaded>
-- MLflow: <https://github.com/mlflow/mlflow>
+| Repository | Intended use |
+| --- | --- |
+| [FinRL](https://github.com/AI4Finance-Foundation/FinRL) | Finance-specific RL environments and experiments; demonstrations must be independently validated |
+| [PGPortfolio](https://github.com/ZhengyaoJiang/PGPortfolio) | Reference implementation for Jiang et al.; useful for portfolio-memory and action ideas, but legacy TensorFlow-era code |
+| [TF-Agents](https://github.com/tensorflow/agents) | TensorFlow-native RL algorithms, replay, and environment patterns |
+| [Stable-Baselines3](https://github.com/DLR-RM/stable-baselines3) | Mature PPO and other PyTorch reference implementations |
+| [Gymnasium](https://github.com/Farama-Foundation/Gymnasium) | Standard RL environment API |
+| [skfolio](https://github.com/skfolio/skfolio) | Portfolio optimization, constraints, and walk-forward evaluation patterns |
+| [Zipline Reloaded](https://github.com/stefan-jansen/zipline-reloaded) | Event-driven backtesting with fill, commission, and slippage concepts |
+| [MLflow](https://github.com/mlflow/mlflow) | Experiment manifests, parameters, metrics, and artifact tracking |
 
 Reference frameworks will be evaluated for environment, reproducibility, and backtesting patterns. Their published demonstrations will not be accepted as validation of this strategy.
 
