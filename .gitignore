@@ -1,4 +1,11 @@
 __pycache__/
 *.py[cod]
+*.pyc
 .pytest_cache/
 .venv/
+*.hdf
+*.hdf5
+*.h5
+
+logs/*
+!logs/.gitkeep

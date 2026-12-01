@@ -1,64 +1,406 @@
 # PyTAAADL
 
-Tactical Asset Allocation using Deep Learning
+**Tactical Asset Allocation with Deep Learning**
 
-a python project for practicing Deep Learning techniques using keras and tensorflow.
+PyTAAADL is an educational research project for studying monthly stock selection with deep learning and reinforcement learning. This branch adds an isolated PyTorch reinforcement-learning pipeline for S&P 500 data while preserving the repository's legacy numbered PyTAAADL scripts.
 
-### Dependencies:
+> **Research use only.** This project is not financial advice. Its predictions and backtests are experimental, can be wrong, and do not imply suitability or profitability for real-money investing.
 
-numpy pandas scipy tensorflow keras time datetime matplotlib
+## Branch goals
 
-### Prerequisite:
+The `experiment/rl-mode` implementation:
 
-create an hdf file that holds stock quotes
+- trains a shared neural network to estimate, for each eligible stock, the probability that its return will exceed a configured threshold;
+- selects up to `K` stocks with the highest probabilities strictly above the configured minimum probability;
+- permits cash to replace any unfilled stock slots;
+- uses whole shares and retains rounding remainder as cash;
+- optimizes a cost-aware monthly portfolio policy with PyTorch REINFORCE;
+- validates on omitted years and randomly withheld stocks;
+- reserves the final two complete years as a locked holdout;
+- records deterministic configurations, checkpoints, metrics, and reports; and
+- supports reproducible model-portfolio forward testing without placing real orders.
 
-"python re-generateHDF5.py"
+The final holdout is not an ordinary tuning dataset. It must only be evaluated after implementation and candidate selection are frozen, and `holdout_approved` must explicitly be set to `true`.
 
-"python PyTAAADL_update_quotes_now.py"
+## How the RL method works
 
+### Monthly decision
 
+After the close on the first HDF5 trading session in a month:
 
-### run PyTAAADL with the commands:
+1. Build per-stock features using only information available by that date.
+2. Reject stocks without sufficient contiguous history.
+3. Reject a stock when more than five repeated-price, near-zero daily sessions are known by the decision date; completed historical months that exceed the limit are also removed from labels, rewards, and executable account exposure.
+4. Predict each remaining stock's probability of exceeding `threshold_percent` over `horizon_sessions`.
+5. Keep only probabilities strictly greater than `minimum_selection_probability`.
+6. Select the highest-probability `min(K, candidates)` stocks.
+7. Leave unfilled stock slots in cash.
+8. Execute whole-share targets at the next recorded adjusted close in the backtest.
 
-1. "python PyTAAADL__0_train_many_DL_models.py" -- Train many deep learning networks with a variety of randomly chosen parameters. Requires folder in repo named pngs
-       
-2. "python PyTAAADL__1_choose_best_performing_trained_models.py" -- Choose best performing DL models to carry forward for use in ensemble model (system of ensemble models). Requires folder in repo named pngs/best_performers4
-         
-3. "python PyTAAADL__2_create_dynamic_persistence_inputs.py" -- Compute ensemble models from amongst best performing DL models in folder pngs/best_performers4. Creates pandas dataframe for input to next step
+If no stock qualifies, the result is a successful all-cash portfolio.
 
-4. "python PyTAAADL__3_evaluate_dynamic_persistence_inputs.py" -- Evaluate parameters to dynamically alter number_stocks, metric used to subset stocks from ensemble model, and number of months to persist choice of number_stocks, metrics.
+### Model
 
-5. "python PyTAAADL__5_suggest_stocks_and_investing_percentages.py" -- Evaluate parameters to dynamically alter number_stocks, metric used to subset stocks from ensemble model, and number of months to persist choice of number_stocks, metrics.
+The initial network is a shared PyTorch temporal CNN:
 
+- nine per-stock feature channels;
+- two one-dimensional convolution layers;
+- global account context for cash fraction, eligible-universe fraction, and prior turnover; and
+- one raw sigmoid probability per eligible stock.
 
-### re-evaluate after after the first trading day each month (22 trading days after the start of the previous month) with the commands:
+Training uses:
 
-A. "python PyTAAADL_update_quotes_now.py"         
+- masked binary cross-entropy on threshold labels;
+- Plackett-Luce sampling without replacement during training exploration;
+- REINFORCE with discounted return-to-go;
+- an exponential moving-average reward baseline;
+- deterministic multi-seed execution; and
+- a net log-account-return reward after whole-share allocation and modeled transaction costs.
 
-B. "python PyTAAADL__2_create_dynamic_persistence_inputs.py" -- Compute ensemble models from amongst best performing DL models in folder pngs/best_performers4. Creates pandas dataframe for input to next step
+During evaluation and recommendation, selection is deterministic rather than sampled.
 
-C. "python PyTAAADL__5_suggest_stocks_and_investing_percentages.py" -- Evaluate parameters to dynamically alter number_stocks, metric used to subset stocks from ensemble model, and number of months to persist choice of number_stocks, metrics.
-       
-### PyTAAADL purpose
+### Pseudo-price protection
 
-PyTAAADL recommends new stock holdings based on training using previous stock histories (DL data) combined with known stock gains/losses one month later (DL labels). PyTAAADL uses this trained network when run at the beginning of a month to suggest stocks to purchase and hold for one month. Repeat each month. It is currently untested but has been trained and backtested to suggest that chosen stocks will perform better than a market index such as the Nasdaq 100 index.
+Leave-year-out validation and other purged runs must not splice raw prices across omitted years. Development backtests convert each permitted contiguous segment into a pseudo-price path by chaining its daily returns from a base value of 100. Features and labels still depend on original, contiguous history. No fill, reward, feature window, label interval, or account transition crosses an omitted segment.
 
-It's up to the user to decide if they want to do anything with the recommendations. This is designed and provided for entertainment only. The author does not accept and responsibility for anything done by others with the recommendations.
+## Portfolio accounting
 
-### Back-test performance
+For `K` conceptual slots:
 
-<div align="center">
-  <img src="https://github.com/DonaldPG/PyTAAADL/blob/master/pngs/PyTAAADL_backtestWithTrend.png">
-</div>
+- each selected stock receives a target budget of `pre-trade account value / K`;
+- an empty slot remains cash;
+- target quantities are floored to whole shares;
+- commission, slippage, and configured impact are charged on both buys and sells;
+- unaffordable share quantities are reduced deterministically; and
+- all remaining value stays in cash.
 
-### Cautionary Notes:
+Fractional shares are rejected by configuration.
 
-This is a work in progress whose main purpose is education about deep learning techniques to be used on other projects that are not related to finances or investment.
+## Repository layout
 
-I have been forward-testing since Feb 2018 to observe and benchmark performance against standard stock indices.
+```text
+pytaaadl_rl/
+  artifacts.py   run IDs, manifests, locking, checkpoints, and reports
+  baselines.py   deterministic comparison strategies
+  cli.py         JSON-first pytaaadl-rl command-line interface
+  config.py      strict TOML parsing and validation
+  data.py        read-only HDF5 and symbol-list adapter
+  environment.py whole-share, cash, and transaction-cost simulation
+  evaluation.py  evaluation, baselines, reports, and recommendations
+  experiments.py split construction and multi-seed training
+  features.py    point-in-time features, labels, and eligibility
+  policy.py      PyTorch encoder and Plackett-Luce sampling
+  selection.py   strict probability filtering and top-K selection
+  splits.py      purged segments and pseudo-price construction
+  training.py    REINFORCE and checkpoint support
 
-Backtests have terrific performance. Forward testing since February 2018, where this system is "paper-traded" manually, initially out-performed the Nasdaq 100 by as much as 10 percent. As of July 2019, it is underperforming the Nasdaq by about 10%. The code has been continually modified during this period. Automatic daily backtests also indicate that this period is one of under-performance that have also been observed, for example in 2000, 2008, and 2015. It is too soon to know if this is typical or uncharacteristic of performance in back-tests.
+tests/           focused synthetic and regression tests
+docs/plans/      design, review, and session documentation
+logs/            local ignored logs; only .gitkeep is tracked
+rl-experiment.toml
+pyproject.toml
+uv.lock
+```
 
-Backtest plots that start ca. 1991 contain different stocks for historical testing than those created by 're-generateHDF5.py' in the PyTAAA repository. Therefore backtest plots will not match those created by PyTAAADL. This is due to changes in the Nasdaq 100 index over time.
+The original `PyTAAADL__*.py`, `functions/`, and `PyTAAADL.params` files remain available for the legacy workflow.
 
-The backtest plots show only an approximation to "Buy & Hold" investing. This is particularly true for the Daily backtest that is created every time the PyTAAA code runs. Buy & Hold is approximated on the plot by the red value curves. The calculations assume that equal dollar investments are made in all the current stocks in the Nasdaq 100 index. For example, note that the current Nasdaq 100 stocks as of February 2014 did not have the same performance during 2000-2003 as the stocks in the index during 2000-2003. Whereas the Nasdaq Index lost more than 50% of its peak value, the stocks that are in the index as of February 2014 AND were also in the index in 2000, maintained nearly constant value over the period. Similar cautions need to be made about the historical backtest performance of PyTAAADL trading recommendations. Therefore, hypothetical performance as portrayed by PyTAAADL backtests should be viewed as untested and unverified. Actual investment performance under real market conditions will almost certainly be lower.
+## Requirements
+
+- Python 3.11 or 3.12
+- [`uv`](https://docs.astral.sh/uv/)
+- a read-only S&P 500 adjusted-close HDF5 file
+- a corresponding one-symbol-per-line text file
+
+The default local paths are:
+
+```text
+../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5
+../pyTAAA_data/SP500/symbols/SP500_Symbols.txt
+```
+
+The HDF5 is expected to contain a pandas DataFrame under `SP500_Symbols`, with ISO date strings on the index and tickers in the columns. Large data files, model checkpoints, logs, and experiment artifacts remain outside the repository.
+
+## Quick start
+
+From the repository root:
+
+```bash
+uv sync --locked
+uv run pytaaadl-rl --help
+uv run pytest -q
+```
+
+The locked project dependencies include PyTorch, pandas, PyTables, h5py, scikit-learn, market calendars, and pytest.
+
+### 1. Audit the input data
+
+```bash
+uv run pytaaadl-rl audit --config rl-experiment.toml
+```
+
+The audit reports:
+
+- schema and date coverage;
+- symbol coverage and list/HDF5 differences;
+- missing and invalid values;
+- calendar gaps;
+- repeated-price stock-month exclusions;
+- input hashes; and
+- known survivorship/current-universe limitations.
+
+### 2. Run deterministic baselines
+
+```bash
+uv run pytaaadl-rl backtest-baseline \
+  --config rl-experiment.toml \
+  --baseline no_trade
+```
+
+Supported baseline names:
+
+```text
+lexicographic_top_k
+random_top_k
+momentum_12_1
+logistic_top_k
+eligible_universe
+no_trade
+```
+
+All baselines use the same whole-share, cash, cost, omitted-segment, and eligibility contracts.
+
+### 3. Train
+
+Run a one-epoch integration smoke first:
+
+```bash
+uv run pytaaadl-rl train \
+  --config rl-experiment.toml \
+  --set training.epochs=1 \
+  --set 'training.seeds=[0]'
+```
+
+Run the configured multi-seed experiment:
+
+```bash
+uv run pytaaadl-rl train --config rl-experiment.toml
+```
+
+Training outputs remain under the configured external artifact root, defaulting to:
+
+```text
+../pyTAAA_runs/rl-mode/<run-id>/
+```
+
+Each run records:
+
+- resolved configuration and input hashes;
+- git source identity;
+- validation year, withheld symbols, and locked holdout;
+- per-seed metrics and checkpoints;
+- events and training reports; and
+- software and economic-assessment status.
+
+Override TOML values explicitly with repeatable `--set section.key=value` arguments.
+
+### 4. Evaluate development validation
+
+```bash
+uv run pytaaadl-rl evaluate \
+  --artifact-root ../pyTAAA_runs/rl-mode \
+  --run <run-id>
+```
+
+This evaluates development validation only. It does not access the locked final holdout.
+
+### 5. Generate a report
+
+```bash
+uv run pytaaadl-rl report \
+  --artifact-root ../pyTAAA_runs/rl-mode \
+  --run <run-id>
+```
+
+Reports distinguish software completion from economic assessment:
+
+- `software_status`: `created`, `running`, `completed`, or `failed`
+- `economic_assessment`: `not_assessed`, `inconclusive`, or `human_review_required`
+
+### 6. Evaluate the locked holdout
+
+Use this only after all model, split, feature, and hyperparameter decisions are frozen:
+
+1. set `holdout_approved = true` in a frozen configuration;
+2. train or reproduce a clean-source run from that configuration; and
+3. run:
+
+```bash
+uv run pytaaadl-rl evaluate \
+  --artifact-root ../pyTAAA_runs/rl-mode \
+  --run <run-id> \
+  --include-holdout
+```
+
+Dirty-source runs are not accepted for locked-holdout evaluation.
+
+## Forward testing with a model portfolio
+
+Forward testing should be paper-only until data quality, survivorship handling, costs, and out-of-sample behavior have been independently reviewed.
+
+### Monthly paper-trading procedure
+
+1. Freeze the trained `run-id`, configuration, checkpoint, and input-data hash.
+2. After the close of the first trading day of a month, update or replace the external HDF5 data through a controlled data process.
+3. Re-run the audit and inspect failures or repeated-price exclusions.
+4. Create a live portfolio context file:
+
+```json
+{
+  "cash": 100000.0,
+  "shares": {
+    "AAPL": 20,
+    "MSFT": 10
+  },
+  "prior_turnover": 0.35
+}
+```
+
+`prior_turnover` is the preceding rebalance's gross traded notional divided by pre-trade account value. Use `0.0` for the initial all-cash portfolio.
+
+5. Request the as-of recommendation:
+
+```bash
+uv run pytaaadl-rl recommend \
+  --artifact-root ../pyTAAA_runs/rl-mode \
+  --run <run-id> \
+  --as-of YYYY-MM-DD \
+  --portfolio portfolio.json
+```
+
+6. The command reports selected symbols, probabilities, target fill date, cash slots, and input account context.
+7. For each selected stock, use the model-portfolio slot budget:
+
+```text
+target shares = floor(pre-trade account value / K / fill price)
+```
+
+Reduce whole-share targets if modeled transaction costs make the portfolio unaffordable. Sell all holdings not selected and leave all unfilled or rounded value as cash.
+
+8. Apply the paper fill at the recorded next adjusted close, not the first signal close.
+9. Store the actual paper values, cash, integer shares, costs, prices, and resulting turnover outside git or in `logs/`.
+10. Before the next monthly decision, construct a new `portfolio.json` from the paper ledger.
+11. Compare the paper portfolio with `no_trade`, an investable broad-market benchmark, and the stored baseline/validation results. Track slippage, missed fills, tax effects, and timing separately from model performance.
+
+Do not shorten the required feature warmup after an omitted or missing interval. Do not silently reuse stale HDF5 rows.
+
+## Configuration
+
+The root [rl-experiment.toml](rl-experiment.toml) contains the initial research defaults. Important controls include:
+
+| Setting | Purpose |
+| --- | --- |
+| `lookback_sessions` | number of model lookback sessions |
+| `horizon_sessions` | threshold-label and prediction horizon |
+| `threshold_percent` | return threshold in percentage points |
+| `minimum_selection_probability` | strict probability cutoff; default `0.5` |
+| `number_stocks` | maximum holdings and conceptual cash/stock slots |
+| `initial_account_value` | initial model-portfolio value |
+| `commission_bps`, `slippage_bps`, `impact_bps` | modeled transaction costs |
+| `maximum_repeated_sessions_per_month` | repeated-price exclusion limit |
+| `seeds` | configured deterministic training seeds |
+| `split_mode` | `leave-year-out` or `walk-forward` |
+| `holdout_approved` | required locked-holdout permission |
+
+Unknown TOML keys are rejected. Relative paths resolve from the TOML file directory.
+
+## Testing
+
+```bash
+uv lock --check
+uv run pytest -q
+uv run pytaaadl-rl --help
+git diff --check
+```
+
+The test suite uses synthetic fixtures and does not require the external 348 MB data file. It covers:
+
+- HDF5 loading and symbol normalization;
+- exact monthly session timing;
+- omitted-year segmentation and pseudo prices;
+- repeated-price exclusions and liquidation;
+- threshold selection, ties, and all-cash portfolios;
+- whole-share and transaction-cost conservation;
+- leakage-safe splits and label intervals;
+- deterministic PyTorch behavior;
+- Plackett-Luce sampling and action-dependent REINFORCE rewards;
+- manifests, resume behavior, CLI validation, and multi-seed evaluation.
+
+## Data and research limitations
+
+- The supplied symbol list is a current-universe list, not a point-in-time S&P 500 membership history.
+- Missing dated membership, delistings, and delisting returns can introduce survivorship bias.
+- Repeated adjusted-close values are treated as potentially unavailable data, not genuine zero volatility.
+- The available data begins with adjusted closes; the first fill model uses the next recorded adjusted close.
+- Monthly decisions provide relatively few independent observations, and market regimes are nonstationary.
+- Pseudo-price reconstruction removes omitted-boundary jumps but does not create missing market history.
+- Backtest overfitting remains possible after extensive random search.
+- Transaction and impact models are approximations.
+- A successful software test does not demonstrate trading profitability, statistical significance, or robustness.
+
+## Troubleshooting
+
+### Missing data file
+
+Confirm that `data.hdf5_path` and `data.symbols_path` resolve relative to the TOML file. The program reads these files but never writes to them.
+
+### No eligible training decisions
+
+Check:
+
+- date coverage and completed years;
+- lookback plus 252-session warmup;
+- repeated-price exclusions;
+- omitted-year/holdout purges; and
+- withheld-stock fraction.
+
+### Recommendation rejected
+
+The `--as-of` value must exactly match an HDF5 trading session, occur strictly after the model's latest training-information date, and include a valid `--portfolio` JSON file.
+
+### Dependency or interpreter mismatch
+
+Use `uv` for this branch:
+
+```bash
+uv sync --locked
+uv run python -c "import torch; print(torch.__version__)"
+```
+
+Do not combine the RL environment with the legacy dependency assumptions without a separate compatibility review.
+
+## Documentation
+
+- [RL implementation plan](docs/plans/rl-stock-selection-plan.md)
+- [Agent review and implementation-readiness log](docs/plans/rl-plan-agent-review.md)
+- [Session summaries](docs/sessions)
+- [Configuration](rl-experiment.toml)
+
+## Contributing
+
+Use focused changes and preserve the legacy scripts unless a change explicitly targets them. New behavior should include synthetic tests, avoid network-dependent tests, avoid committing external HDF5 data or model checkpoints, and preserve no-look-ahead and whole-share accounting contracts.
+
+Before submitting changes:
+
+```bash
+uv lock --check
+uv run pytest -q
+git diff --check
+```
+
+## Legacy workflow
+
+The original numbered scripts and TensorFlow/Keras research remain in the repository for historical compatibility and are not the entry point for `experiment/rl-mode`. Do not assume that the new `uv` environment is backward-compatible with those scripts.
+
+## Disclaimer
+
+PyTAAADL is provided for education and experimentation only. It is not investment, legal, tax, or financial advice. Backtests are hypothetical and may be materially affected by data quality, survivorship bias, transaction costs, slippage, market impact, and regime changes. The authors accept no responsibility for losses or decisions based on this project.

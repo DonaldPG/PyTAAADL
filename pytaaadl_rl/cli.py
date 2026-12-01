@@ -75,7 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--portfolio",
         required=True,
         type=Path,
-        help='JSON object with {"cash": number, "shares": {"SYMBOL": integer}}',
+        help=(
+            'JSON object with {"cash": number, '
+            '"shares": {"SYMBOL": integer}, "prior_turnover": number}'
+        ),
     )
     recommendation.set_defaults(handler=_recommend)
 
