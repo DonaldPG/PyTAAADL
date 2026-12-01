@@ -59,6 +59,34 @@ Training uses:
 
 During evaluation and recommendation, selection is deterministic rather than sampled.
 
+### Input normalization and regularization
+
+Raw share prices are not passed to the neural network. A `$5` stock and a `$500` stock are compared using scale-independent, dimensionless features:
+
+```text
+r_t = P_t / P_(t-1) - 1
+    = (P_t - P_(t-1)) / P_(t-1)
+```
+
+Note that `- 1.0` is already included by the ratio definition. The equivalent difference formula is `(P_t - P_(t-1)) / P_(t-1)` without another `- 1.0`.
+
+The nine channels are:
+
+- one-, five-, 21-, 63-, and 252-session compounded returns;
+- current price relative to the 21-, 63-, and 252-session moving averages; and
+- annualized 21-session volatility.
+
+Each channel is standardized as `(x - mean) / standard_deviation`, where the mean and scale are fitted only on training-fold feature values and reused unchanged for validation, holdout, and recommendation. Constant channels receive scale `1.0`. Thus the model never learns normalization statistics from future evaluation data.
+
+Training also applies:
+
+- L2 weight decay, configured by `l2_weight`;
+- global gradient-norm clipping, configured by `gradient_clip_norm`;
+- masked BCE so ineligible stock-month labels do not contribute; and
+- deterministic multi-seed aggregation to expose model-run variance.
+
+Raw prices remain in the simulator because they are required for whole-share counts, fills, costs, and account values; only return-like features enter the neural network.
+
 ### Pseudo-price protection
 
 Leave-year-out validation and other purged runs must not splice raw prices across omitted years. Development backtests convert each permitted contiguous segment into a pseudo-price path by chaining its daily returns from a base value of 100. Features and labels still depend on original, contiguous history. No fill, reward, feature window, label interval, or account transition crosses an omitted segment.

@@ -102,3 +102,26 @@ def test_label_interval_cannot_cross_omission(synthetic_panel) -> None:
     regular_dates = {sample.decision_date for sample in regular}
     purged_dates = {sample.decision_date for sample in purged}
     assert purged_dates < regular_dates
+
+
+def test_feature_values_are_invariant_to_raw_price_scale(synthetic_panel) -> None:
+    decision_index, _ = monthly_decision_indexes(synthetic_panel)[-2]
+    first = build_monthly_decision(synthetic_panel, decision_index, 2)
+    symbol = first.eligible_symbols[0]
+    symbol_index = synthetic_panel.symbols.index(symbol)
+    scaled_matrix = synthetic_panel.adjusted_close.copy()
+    scaled_matrix[:, symbol_index] *= 1000.0
+    scaled = replace(
+        synthetic_panel,
+        adjusted_close=scaled_matrix,
+    )
+    second = build_monthly_decision(scaled, decision_index, 2)
+
+    first_row = first.eligible_symbols.index(symbol)
+    second_row = second.eligible_symbols.index(symbol)
+    np.testing.assert_allclose(
+        first.feature_tensor[first_row],
+        second.feature_tensor[second_row],
+        rtol=1e-12,
+        atol=1e-12,
+    )
