@@ -371,6 +371,7 @@ def train_run(
                 commission_bps=config.costs.commission_bps,
                 slippage_bps=config.costs.slippage_bps,
                 impact_bps=config.costs.impact_bps,
+                convolution_mode=config.training.convolution_mode,
             )
             config_hash = sha256(
                 json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
@@ -381,7 +382,9 @@ def train_run(
             for seed in all_seeds:
                 seed_config = replace(trainer_config, seed=seed)
                 trainer = ReinforceTrainer(
-                    StockSelectionPolicy(), seed_config, normalizer=normalizer
+                    StockSelectionPolicy(config.training.convolution_mode),
+                    seed_config,
+                    normalizer=normalizer,
                 )
                 start_epoch = 0
                 if resume:
@@ -594,7 +597,7 @@ def load_trainer_checkpoint(
     config = config_from_dict(manifest.resolved_config)
     selected_seed = config.training.seed if seed is None else seed
     trainer = ReinforceTrainer(
-        StockSelectionPolicy(),
+        StockSelectionPolicy(config.training.convolution_mode),
         TrainingConfig(
             learning_rate=config.training.learning_rate,
             probability_loss_weight=config.training.probability_loss_weight,
@@ -612,6 +615,7 @@ def load_trainer_checkpoint(
             commission_bps=config.costs.commission_bps,
             slippage_bps=config.costs.slippage_bps,
             impact_bps=config.costs.impact_bps,
+            convolution_mode=config.training.convolution_mode,
         ),
     )
     primary_records = [

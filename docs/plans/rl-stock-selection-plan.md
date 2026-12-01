@@ -96,7 +96,7 @@ A shared stock encoder will score each stock independently, making the policy pe
 
 Initial daily feature channels, in fixed order, are: one-, five-, 21-, 63-, and 252-session simple returns; distances from the 21-, 63-, and 252-session moving averages; and 21-session annualized realized volatility. The maximum feature window `W=252` also fixes the minimum warmup. For `S` eligible symbols and `L=lookback_sessions`, the tensor shape is `(S, L, 9)`. Each decision therefore requires `(L - 1) + W` prior valid sessions. If the required history is unavailable, the symbol is not eligible. Each channel is z-normalized independently using only training-fold observations. No missing-value padding reaches the encoder.
 
-The shared encoder is a PyTorch temporal CNN with `Conv1d(9,32,kernel_size=5,padding=2)`, `Conv1d(32,16,kernel_size=3,padding=1)`, ReLU after each convolution, adaptive mean pooling, `Linear(16,16,ReLU)`, and one sigmoid output. A global branch maps cash fraction, eligible fraction, and prior-month turnover through a 4-unit ReLU layer before concatenation.
+The shared encoder is a PyTorch temporal CNN with kernel sizes 5 and 3, ReLU after each convolution, adaptive mean pooling, `Linear(16,16,ReLU)`, and one sigmoid output. A global branch maps cash fraction, eligible fraction, and prior-month turnover through a 4-unit ReLU layer before concatenation. `convolution_mode` is a sampled training hyperparameter: `causal` applies left-only padding so output `t` cannot observe future positions and is the default; `same` applies symmetric zero padding. The mode is persisted in config, manifests, and checkpoints.
 
 ### Probability head
 

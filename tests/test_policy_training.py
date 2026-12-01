@@ -4,6 +4,7 @@ import torch
 
 from pytaaadl_rl.features import FeatureNormalizer
 from pytaaadl_rl.policy import (
+    CausalConv1d,
     StockSelectionPolicy,
     plackett_luce_log_probability,
     sample_plackett_luce,
@@ -48,6 +49,37 @@ def test_policy_has_raw_sigmoid_output_for_each_eligible_symbol() -> None:
 
     assert probabilities.shape == (3,)
     assert ((probabilities >= 0) & (probabilities <= 1)).all()
+
+
+def test_causal_convolution_does_not_observe_future_positions() -> None:
+    layer = CausalConv1d(1, 1, kernel_size=3)
+    with torch.no_grad():
+        layer.weight.fill_(1.0)
+        layer.bias.zero_()
+    original = torch.arange(6, dtype=torch.float32).reshape(1, 1, 6)
+    changed = original.clone()
+    changed[:, :, 4:] += 1000.0
+
+    before = layer(original)[0, 0]
+    after = layer(changed)[0, 0]
+
+    torch.testing.assert_close(before[:4], after[:4])
+    assert before[0].item() == 0.0
+    assert before[1].item() == 1.0
+    assert before[2].item() == 3.0
+
+
+def test_policy_supports_causal_and_same_padding_modes() -> None:
+    features = torch.randn(3, 8, 9)
+    context = torch.tensor([0.5, 1.0, 0.1])
+
+    causal = StockSelectionPolicy(convolution_mode="causal")
+    same = StockSelectionPolicy(convolution_mode="same")
+
+    assert causal(features, context).shape == (3,)
+    assert same(features, context).shape == (3,)
+    assert causal.convolution_mode == "causal"
+    assert same.convolution_mode == "same"
 
 
 def test_plackett_luce_exact_probability_and_strict_threshold() -> None:

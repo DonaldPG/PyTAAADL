@@ -35,6 +35,7 @@ class TrainingConfig:
     seed: int = 0
     deterministic: bool = True
     device: str = "cpu"
+    convolution_mode: str = "causal"
     initial_account_value: float = 100000.0
     commission_bps: float = 10.0
     slippage_bps: float = 5.0
@@ -53,6 +54,8 @@ class TrainingConfig:
             raise ValueError("discount_factor must be in [0, 1]")
         if not 0 <= self.baseline_rate <= 1:
             raise ValueError("baseline_rate must be in [0, 1]")
+        if self.convolution_mode not in {"causal", "same"}:
+            raise ValueError("convolution_mode must be 'causal' or 'same'")
         if self.initial_account_value <= 0:
             raise ValueError("initial_account_value must be positive")
         if min(self.commission_bps, self.slippage_bps, self.impact_bps) < 0:
@@ -509,7 +512,7 @@ def training_smoke_test(
     if labels.shape != (stock_features.shape[0],):
         raise ValueError("labels must contain one value per symbol")
     normalizer = FeatureNormalizer.fit([stock_features])
-    model = StockSelectionPolicy()
+    model = StockSelectionPolicy(chosen_config.convolution_mode)
     trainer = ReinforceTrainer(model, chosen_config, normalizer=normalizer)
     decision = TrainingDecision(
         stock_features=stock_features,

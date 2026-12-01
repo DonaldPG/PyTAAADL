@@ -208,6 +208,7 @@ def _sample_configs(args: argparse.Namespace) -> dict[str, Any]:
             base.training,
             validation_year=rng.choice(years),
             withheld_stock_fraction=rng.choice((0.10, 0.20, 0.30)),
+            convolution_mode=rng.choice(("causal", "same")),
         )
         sampled = replace(base, strategy=strategy, training=training)
         destination = output / f"sample-{index + 1:04d}.toml"

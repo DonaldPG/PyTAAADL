@@ -8,19 +8,40 @@ from typing import Sequence
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 MINIMUM_PL_WEIGHT: float = 1e-6
+
+
+class CausalConv1d(nn.Conv1d):
+    """A Conv1d whose output at time t never observes times after t."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        padding = kwargs.pop("padding", 0)
+        if padding not in (0, (0,)):
+            raise ValueError("CausalConv1d does not support explicit padding")
+        super().__init__(*args, padding=0, **kwargs)
+
+    def forward(self, input: Tensor) -> Tensor:
+        left_padding = (self.kernel_size[0] - 1) * self.dilation[0]
+        return super().forward(F.pad(input, (left_padding, 0)))
 
 
 class StockSelectionPolicy(nn.Module):
     """Shared temporal encoder for independently scored eligible stocks."""
 
-    def __init__(self) -> None:
+    def __init__(self, convolution_mode: str = "causal") -> None:
         super().__init__()
+        if convolution_mode not in {"causal", "same"}:
+            raise ValueError("convolution_mode must be 'causal' or 'same'")
+        convolution = CausalConv1d if convolution_mode == "causal" else nn.Conv1d
+        first_padding = 0 if convolution_mode == "causal" else 2
+        second_padding = 0 if convolution_mode == "causal" else 1
+        self.convolution_mode = convolution_mode
         self.temporal = nn.Sequential(
-            nn.Conv1d(9, 32, kernel_size=5, padding=2),
+            convolution(9, 32, kernel_size=5, padding=first_padding),
             nn.ReLU(),
-            nn.Conv1d(32, 16, kernel_size=3, padding=1),
+            convolution(32, 16, kernel_size=3, padding=second_padding),
             nn.ReLU(),
             nn.AdaptiveAvgPool1d(1),
         )

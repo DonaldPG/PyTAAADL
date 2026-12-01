@@ -24,6 +24,7 @@ fractional_shares = false
 seed = 0
 seeds = [0, 1, 2, 3, 4]
 device = "cpu"
+convolution_mode = "causal"
 validation_year = 0
 withheld_stock_fraction = 0.20
 epochs = 100

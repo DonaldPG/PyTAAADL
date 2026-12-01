@@ -46,6 +46,7 @@ class TrainingRuntimeConfig:
     seed: int = 0
     seeds: tuple[int, ...] = (0, 1, 2, 3, 4)
     device: str = "cpu"
+    convolution_mode: str = "causal"
     validation_year: int = 0
     withheld_stock_fraction: float = 0.20
     epochs: int = 100
@@ -130,7 +131,13 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         if not isinstance(value, bool):
             raise ConfigError(f"{section}.{name} must be boolean")
         return value
-    if name in {"hdf5_key", "weighting", "device", "split_mode"}:
+    if name in {
+        "hdf5_key",
+        "weighting",
+        "device",
+        "split_mode",
+        "convolution_mode",
+    }:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{section}.{name} must be a nonempty string")
         return value
@@ -279,6 +286,8 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("validation_year must be zero or a calendar year")
     if training.split_mode not in {"leave-year-out", "walk-forward"}:
         raise ConfigError("split_mode must be leave-year-out or walk-forward")
+    if training.convolution_mode not in {"causal", "same"}:
+        raise ConfigError("convolution_mode must be causal or same")
     if any(seed < 0 for seed in training.seeds) or training.seed < 0:
         raise ConfigError("random seeds must be nonnegative")
     if training.seed not in training.seeds:

@@ -48,6 +48,13 @@ The initial network is a shared PyTorch temporal CNN:
 - global account context for cash fraction, eligible-universe fraction, and prior turnover; and
 - one raw sigmoid probability per eligible stock.
 
+Temporal convolution padding is a training configuration:
+
+- `convolution_mode = "causal"` uses left-only padding, so an output at session `t` depends only on current and earlier sessions; this is the default.
+- `convolution_mode = "same"` uses symmetric zero padding at both temporal edges, retaining the conventional same-length CNN behavior.
+
+Sampled experiment configurations choose between both modes. The selected mode is written into the resolved config and checkpoint, allowing held-out results to reproduce the exact model.
+
 Training uses:
 
 - masked binary cross-entropy on threshold labels;
@@ -336,6 +343,7 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `commission_bps`, `slippage_bps`, `impact_bps` | modeled transaction costs |
 | `maximum_repeated_sessions_per_month` | repeated-price exclusion limit |
 | `seeds` | configured deterministic training seeds |
+| `convolution_mode` | `causal` for no-future-context convolution or `same` for symmetric padding |
 | `split_mode` | `leave-year-out` or `walk-forward` |
 | `holdout_approved` | required locked-holdout permission |
 
