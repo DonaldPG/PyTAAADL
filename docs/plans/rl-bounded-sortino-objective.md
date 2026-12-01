@@ -2,18 +2,20 @@
 
 ## Status and recommendation
 
-Research and implementation plan, researched on 2026-12-01. The first
-logit-ranking update is implemented; the objective and temperature proposals
-remain unimplemented. This is experimental methodology, not financial advice.
+Research and implementation plan, researched on 2026-12-01. Logit ranking and
+the interim square-root Sortino scoring described below are implemented; the
+capped objective and temperature proposals remain unimplemented. This is
+experimental methodology, not financial advice.
 
 Implementation order:
 
 1. **First update (implemented): expose logits and rank by them, only.** Preserve existing
    probability filtering and training behavior. Do not introduce temperature,
    capped Sortino, or a cash penalty in this update.
-2. **Later update, in a continued or separate session:** cap Sortino's
-   contribution to optimization at 3.0, rather than rejecting portfolios whose
-   measured Sortino exceeds 3. Keep the raw ratio in reports.
+2. **Interim update (implemented):** use account value times signed square-root
+   Sortino for the development checkpoint gate and calibration ranking. Keep
+   raw ratios in reports. This compresses high ratios but is not a cap.
+   The proposed capped objective below remains a separate future experiment.
 3. Consider temperature calibration or a cash penalty as separate experiments,
    only after ranking is fixed and diagnostics justify them.
 
@@ -92,9 +94,12 @@ not sum to one.
   `log1p` of terminal account multiple times the selected risk ratio. A signed
   logarithm compresses a score but does **not** mathematically bound it.
 - [Calibration and experiment control](../../pytaaadl_rl/experiments.py) use
-  account value times the raw risk ratio for calibration ranking and for the
-  development-year checkpoint-saving gate. Adaptive labels also respond to
-  raw ratio highs. Capping only the printed table would fix none of these.
+  account value times signed square-root Sortino for calibration ranking and
+  the development-year checkpoint gate; Sharpe scoring remains value times raw
+  Sharpe. Negative Sortino uses `-sqrt(abs(sortino))`. Adaptive labels still
+  respond to raw ratio highs, and the episode training bonus is unchanged.
+  Existing raw-product Sortino checkpoints cannot be resumed under this scoring
+  method. Square-root compression is unbounded, not the proposed cap.
 - Training and [evaluation](../../pytaaadl_rl/evaluation.py) use
   `sqrt(mean(negative_monthly_returns**2))` as downside deviation, with a zero
   target return. Tiny losses make the denominator tiny even when it is nonzero.
@@ -112,6 +117,24 @@ post-fill cash weights, and exposure before attributing the result to cash.
 Uniformly scaling a fixed return series toward cash at a zero target scales
 both its mean and downside deviation, leaving Sortino unchanged (ignoring
 costs). Selectively avoiding losing months can change it substantially.
+
+### Cash and risk-free benchmarks
+
+Gross invested-stock diagnostics were tried and removed; current reporting
+uses whole-account metrics. Excluding all-cash periods would make an
+invested-only ratio conditional on invested periods rather than a complete
+calendar-year strategy return.
+
+Sharpe's framework uses return relative to a benchmark, often a risk-free
+rate [6]; cash actually earns zero in this simulator, which is not necessarily
+the same as an external risk-free rate. Subtracting a benchmark does not credit
+interest to cash. A fixed positive stock weight and zero-interest cash with a
+zero target scale both return and downside deviation equally, leaving the ratio
+unchanged; changing exposure can change it. Cash exclusion cannot cure
+near-zero-denominator ratios. CFA Institute highlights the importance of
+understanding holdings- and transaction-based attribution [7]; gross
+invested-stock performance must not be confused with net whole-account
+performance.
 
 ### Metric-definition caution
 
@@ -136,8 +159,9 @@ Keep monthly targets and annualization consistent. Do not equate the classifier'
 Defer this objective change until the logit-ranking update has been implemented
 and validated. It can be addressed in a continued or separate session.
 
-Prefer an additive objective over `policy_value * sortino`. Multiplication
-reverses the preference for higher account values when Sortino is negative.
+Prefer an additive objective over `policy_value * signed_sqrt(sortino)`.
+Multiplication reverses the preference for higher account values when Sortino
+is negative, even with the signed square root.
 For equal-duration episodes, propose:
 
 ```python
@@ -301,3 +325,9 @@ for this proposal.
    ranking logits avoids losing that ordering to saturated probabilities.
    Temperature calibration, training-time temperature, and sampling temperature
    are distinct later considerations; none is included in the first update.
+6. [William Sharpe: The Sharpe Ratio](https://web.stanford.edu/~wfsharpe/art/sr/SR.htm).
+   Explains differential returns relative to a benchmark, scale independence,
+   and combinations of a risky investment with risk-free cash.
+7. [CFA Institute: Portfolio Performance Evaluation](https://www.cfainstitute.org/insights/professional-learning/refresher-readings/2026/portfolio-performance-evaluation).
+   Discusses holdings- and transactions-based attribution and the importance of
+   understanding how performance measures are constructed.

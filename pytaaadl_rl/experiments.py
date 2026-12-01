@@ -42,6 +42,8 @@ from .training import (
     resolve_device,
 )
 
+SORTINO_SCORE_METHOD = "value_times_signed_sqrt_sortino_v1"
+
 
 def complete_years(panel: MarketPanel) -> tuple[int, ...]:
     """Find complete calendar years represented near both calendar boundaries."""
@@ -339,17 +341,26 @@ def _episode_groups(
     return tuple(episodes)
 
 
+def _value_risk_score(
+    account_value: float, risk_ratio: float | None, risk_metric: str
+) -> float | None:
+    if risk_ratio is None:
+        return None
+    ratio = float(risk_ratio)
+    if risk_metric == "sortino":
+        ratio = math.copysign(math.sqrt(abs(ratio)), ratio)
+    return float(account_value) * ratio
+
+
 def _calibration_score(
     metrics: dict[str, Any], risk_metric: str = "sortino"
 ) -> tuple[float, float, float, float, float]:
     risk_ratio = metrics.get(f"{risk_metric}_ratio")
-    combined = (
-        float(metrics["terminal_account_value"]) * float(risk_ratio)
-        if risk_ratio is not None
-        else float("-inf")
+    combined = _value_risk_score(
+        metrics["terminal_account_value"], risk_ratio, risk_metric
     )
     return (
-        combined,
+        combined if combined is not None else float("-inf"),
         float(metrics["portfolio_return"]),
         float(risk_ratio) if risk_ratio is not None else float("-inf"),
         -float(metrics["probability_bce"]),
@@ -515,6 +526,13 @@ def train_run(
     if run_dir != config.artifacts.root / manifest.run_id:
         raise ArtifactError("run path escaped artifact root")
     with run_lock(run_dir, recover_stale=recover_lock):
+        if config.training.risk_metric == "sortino" and any(
+            record.get("policy_value_risk_method") != SORTINO_SCORE_METHOD
+            for record in manifest.checkpoints
+        ):
+            raise ArtifactError(
+                "Sortino checkpoint scoring method is incompatible; start a new run"
+            )
         try:
             manifest.software_status = "running"
             append_event(run_dir, {"event": "training_started"})
@@ -739,10 +757,10 @@ def train_run(
                     risk_key = f"{config.training.risk_metric}_ratio"
                     policy_risk = policy_metrics[risk_key]
                     basket_risk = benchmark_metrics[risk_key]
-                    value_risk = (
-                        float(policy_metrics["terminal_account_value"]) * float(policy_risk)
-                        if policy_risk is not None
-                        else None
+                    value_risk = _value_risk_score(
+                        policy_metrics["terminal_account_value"],
+                        policy_risk,
+                        config.training.risk_metric,
                     )
                     new_best_value_risk = (
                         value_risk is not None
@@ -812,6 +830,11 @@ def train_run(
                                 "grad_norm": last_loss.grad_norm,
                             },
                             "policy_value_risk": value_risk,
+                            "policy_value_risk_method": (
+                                SORTINO_SCORE_METHOD
+                                if config.training.risk_metric == "sortino"
+                                else "value_times_sharpe"
+                            ),
                             "threshold_percent": current_threshold,
                             "next_threshold_percent": next_threshold,
                             "best_policy_risk": best_policy_risk,

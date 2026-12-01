@@ -139,12 +139,14 @@ def test_progress_metrics_use_net_account_values_and_zero_risk_free_rate() -> No
             account_value_after=value,
             selection=SimpleNamespace(fill_date=pd.Timestamp(date).date()),
             status="SELECTED",
+            reward=None,
         )
         for value, date in [(99.0, "2021-01-04"), (110.0, "2021-02-02"), (105.0, "2021-03-02")]
     ]
     metrics = evaluation._progress_metrics(results, 100.0)
     returns = np.array([0.10, 105.0 / 110.0 - 1.0])
     assert metrics["terminal_account_value"] == 105.0
+    assert "stock_sleeve" not in metrics
     assert metrics["monthly_returns"] == pytest.approx(returns)
     assert metrics["sharpe_ratio"] == pytest.approx(
         returns.mean() / returns.std(ddof=1) * np.sqrt(12.0)
@@ -152,6 +154,35 @@ def test_progress_metrics_use_net_account_values_and_zero_risk_free_rate() -> No
     for item in results:
         item.account_value_after = 100.0
     assert evaluation._progress_metrics(results, 100.0)["sharpe_ratio"] is None
+
+
+def test_backtest_uses_repeat_excluded_reward_prices(tmp_path, monkeypatch) -> None:
+    dates = pd.to_datetime(["2020-01-02", "2020-01-03", "2020-02-03", "2020-02-04"])
+    panel = MarketPanel(
+        dates=tuple(value.date() for value in dates),
+        symbols=("A",),
+        adjusted_close=np.array([[10.0], [10.0], [15.0], [15.0]]),
+        source_path=tmp_path / "synthetic",
+        data_hash="synthetic",
+    )
+    monkeypatch.setattr(
+        MarketPanel, "repeated_price_month_exclusions",
+        lambda self, **kwargs: {(2020, 1, "A"): 6},
+    )
+    from pytaaadl_rl.environment import run_monthly_backtest
+    from pytaaadl_rl.baselines import lexicographic_top_k
+
+    results = run_monthly_backtest(
+        panel,
+        lambda decision, fill, eligible: lexicographic_top_k(
+            eligible, 1, decision_date=decision, fill_date=fill
+        ),
+        initial_account_value=100.0,
+        number_stocks=1, commission_bps=0.0, slippage_bps=0.0,
+        eligibility_function=lambda _index: ("A",),
+    )
+    assert results[0].reward == pytest.approx(0.0)
+    assert "stock_sleeve" not in evaluation.account_metrics(results, 100.0)
 
 
 def test_training_progress_formats_aligned_display_values() -> None:
@@ -185,6 +216,9 @@ def test_training_progress_formats_aligned_display_values() -> None:
     assert "1.268" in row
     assert "117,045" in row
     assert "1.300" in row
+    header = experiments._training_table_header(epochs=100, risk_metric="sortino")
+    assert "stock_sortino" not in header
+    assert "invested/cash" not in header
     assert row.endswith("0/0            x                 x                    x")
     assert experiments._formatted_progress_metrics(policy, basket) == {
         "policy_value": "116,318",
@@ -454,11 +488,39 @@ def test_training_emits_epoch_inference_comparison(
     assert progress["new_best_value_risk"] is True
 
 
+@pytest.mark.parametrize(
+    ("risk", "expected"),
+    [(4.0, 200.0), (0.25, 50.0), (0.0, 0.0), (-4.0, -200.0), (None, None)],
+)
+def test_sortino_score_uses_signed_square_root(risk, expected) -> None:
+    assert experiments._value_risk_score(100.0, risk, "sortino") == expected
+
+
+def test_calibration_sortino_score_compresses_risk_but_sharpe_is_unchanged() -> None:
+    def metrics(value, risk):
+        return {
+            "terminal_account_value": value, "sortino_ratio": risk,
+            "sharpe_ratio": risk, "portfolio_return": 0.0,
+            "probability_bce": 1.0, "selection_coverage": 1.0,
+        }
+
+    higher_value = metrics(200.0, 1.0)
+    higher_risk = metrics(100.0, 3.0)
+    assert experiments._calibration_score(higher_value, "sortino") > (
+        experiments._calibration_score(higher_risk, "sortino")
+    )
+    assert experiments._calibration_score(higher_value, "sharpe") < (
+        experiments._calibration_score(higher_risk, "sharpe")
+    )
+
+
 @pytest.mark.parametrize("risk_metric", ["sortino", "sharpe"])
-@pytest.mark.parametrize("mode", ["normal", "resume", "undefined"])
+@pytest.mark.parametrize("mode", ["normal", "resume", "undefined", "legacy"])
 def test_training_saves_only_new_policy_value_risk_highs(
     tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
 ) -> None:
+    if mode == "legacy" and risk_metric != "sortino":
+        pytest.skip("Sharpe scoring is unchanged")
     config = _config(tmp_path)
     config = replace(
         config,
@@ -494,7 +556,7 @@ def test_training_saves_only_new_policy_value_risk_highs(
     )
     calibration_scores = iter(
         [1, 2, 100, 100, 100, 100, 100, 100, 1]
-        if mode == "resume" else [1, 2, 100, 100, 100, 1]
+        if mode in {"resume", "legacy"} else [1, 2, 100, 100, 100, 1]
     )
     def calibration(*args, **kwargs):
         score = next(calibration_scores)
@@ -511,10 +573,12 @@ def test_training_saves_only_new_policy_value_risk_highs(
     }
     values = [
         (100.0, None), (110.0, 1.1), (110.0, 1.1),
-        (120.0, 0.9), (999.0, None), (130.0, 1.0),
+        (120.0, 0.95 if risk_metric == "sortino" else 0.9),
+        (999.0, None), (130.0, 1.0),
     ]
-    if mode == "resume":
-        values = values[:4] + [None] + values[2:]
+    if mode in {"resume", "legacy"}:
+        resume_from = 4 if risk_metric == "sortino" else 2
+        values = values[:4] + [None] + values[resume_from:]
     elif mode == "undefined":
         values = [(100.0, None)] * 6
     values_and_risks = iter(values)
@@ -537,10 +601,20 @@ def test_training_saves_only_new_policy_value_risk_highs(
         run_dir = next(config.artifacts.root.iterdir())
         assert not list((run_dir / "checkpoints").glob("*.pt"))
         return
-    if mode == "resume":
+    if mode in {"resume", "legacy"}:
         with pytest.raises(KeyboardInterrupt):
             experiments.train_run(config)
         run_dir = next(config.artifacts.root.iterdir())
+        if mode == "legacy":
+            manifest_path = run_dir / "manifest.json"
+            legacy_manifest = json.loads(manifest_path.read_text())
+            for record in legacy_manifest["checkpoints"]:
+                record.pop("policy_value_risk_method")
+            manifest_path.write_text(json.dumps(legacy_manifest))
+            with pytest.raises(experiments.ArtifactError, match="scoring method is incompatible"):
+                experiments.train_run(config, resume=run_dir.name)
+            assert json.loads(manifest_path.read_text())["software_status"] == "running"
+            return
         output = experiments.train_run(config, resume=run_dir.name)
     else:
         output = experiments.train_run(config)
@@ -548,16 +622,29 @@ def test_training_saves_only_new_policy_value_risk_highs(
     manifest = json.loads((run_dir / "manifest.json").read_text())
     events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     progress = [item for item in events if item["event"] == "epoch_backtest"]
-    expected_highs = [False, True, False, False, False, True]
-    if mode == "resume":
+    if risk_metric == "sortino":
+        expected_highs = [False, True, False, True, False, True]
+    elif mode == "resume":
         expected_highs = [False, True, False, False, False, False, False, True]
+    else:
+        expected_highs = [False, True, False, False, False, True]
     assert [item["new_best_value_risk"] for item in progress] == expected_highs
-    assert [item["epoch"] for item in manifest["checkpoints"]] == [2, 6]
-    assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == pytest.approx([121.0, 130.0])
-    assert [item["selected"] for item in manifest["checkpoints"]] == [True, False]
-    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 2
+    first_score = 110.0 * (np.sqrt(1.1) if risk_metric == "sortino" else 1.1)
+    expected_epochs = [2, 4, 6] if risk_metric == "sortino" else [2, 6]
+    expected_scores = (
+        [first_score, 120.0 * np.sqrt(0.95), 130.0]
+        if risk_metric == "sortino" else [first_score, 130.0]
+    )
+    assert [item["epoch"] for item in manifest["checkpoints"]] == expected_epochs
+    assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == pytest.approx(expected_scores)
+    assert [item["selected"] for item in manifest["checkpoints"]] == (
+        [False, True, False] if risk_metric == "sortino" else [True, False]
+    )
+    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == (
+        4 if risk_metric == "sortino" else 2
+    )
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
-        "seed-0-epoch-00002.pt", "seed-0-epoch-00006.pt",
+        f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
     rows = [line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("0  ")]
     assert [row[-1] == "x" for row in rows] == expected_highs

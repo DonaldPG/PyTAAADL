@@ -225,11 +225,75 @@ Run the configured multi-seed experiment:
 uv run pytaaadl-rl train --config rl-experiment.toml
 ```
 
-Each configured seed is an independent policy initialization trained on the same
-split and then reported separately. Seeds share no weights or optimizer state;
-their results are samples of sensitivity to random initialization and stochastic
-action sampling, and the primary purpose of the aggregate is to show the
-cross-seed distribution rather than average different parameter vectors.
+#### Understanding training seeds
+
+A seed is the starting number for a repeatable sequence of random choices. Think
+of each seed as an analyst given the same historical data and assignment, but
+starting with different initial assumptions and trying different stock choices
+while learning. The analysts work independently: one does not pass its model
+or optimizer state to the next.
+
+The configured example uses:
+
+```toml
+seed = 0
+seeds = [0, 1, 2, 3, 4]
+epochs = 100
+```
+
+| Setting | What it controls |
+| --- | --- |
+| `seed = 0` | Run-level random choices, including the withheld stocks and, when `validation_year = 0`, the development year. It also identifies the primary seed for default recommendations. |
+| `seeds = [0, 1, 2, 3, 4]` | Five independent model initializations and sequences of training stock choices, trained on the same run-level split. |
+| `epochs = 100` | Up to 100 training passes per seed. Five seeds therefore mean up to 500 seed-epochs, not 500 independent datasets. |
+
+Each seed starts a fresh model, trains independently, maintains its own adaptive
+threshold history, and contributes a selected checkpoint. The seeds share the
+same underlying market data, development-year split, withheld-stock set, and
+training/calibration periods. The program does not combine their model weights.
+Evaluation reports seeds separately; default recommendations use the primary
+seed's selected checkpoint.
+
+For example, the following **hypothetical** development-year results start from
+the same `$100,000` account value and use Sortino:
+
+| Seed | Ending policy value | Policy Sortino | Combined score: value × √Sortino |
+| ---: | ---: | ---: | ---: |
+| 0 | $125,000 | 1.20 | 136,931 |
+| 1 | $119,000 | 1.35 | 138,266 |
+| 2 | $128,000 | 0.90 | 121,431 |
+| 3 | $121,000 | 1.10 | 126,906 |
+| 4 | $102,000 | 0.50 | 72,125 |
+
+With Sortino selected, the combined score is terminal account value multiplied
+by the signed square root of the annualized Sortino: `√Sortino` when nonnegative,
+and `−√|Sortino|` when negative. For seed 1, `119,000 × √1.35 ≈ 138,266`.
+If Sharpe is selected instead, the score remains value multiplied by Sharpe.
+The score is a ranking measure, **not dollars earned**.
+The example shows that a higher account value need not yield the highest
+combined score. It does not claim these values are actual results or that the
+highest-scoring seed will perform best in another period.
+
+The development-year combined score is a **per-seed checkpoint-saving gate**,
+not an automatic contest that selects the best seed for recommendations.
+Separately, calibration ranks each seed's saved checkpoints using the same
+formula calculated on the calibration slice, followed by portfolio return,
+risk ratio, lower probability error, and selection coverage as tie-breakers.
+The development-year and calibration scores can differ because they use
+different periods.
+
+Compare the distribution across seeds rather than relying on one result: do most
+perform reasonably, how variable are the outcomes, and do they select similar
+stocks? Agreement across seeds measures sensitivity to random starting conditions
+on this shared split; it does not replace evaluation across different market
+periods. The development year affects checkpoint eligibility and is not an
+independent final test.
+
+The square root reduces the influence of a high Sortino but does **not** cap it.
+An undefined or non-finite development score cannot establish a checkpoint high;
+a tiny measured downside can still produce an unusually large Sortino. When the
+ratio is negative, multiplying by a larger account value makes the score more
+negative, so this score does not always reward higher value.
 
 Training defaults to `device = "auto"`: PyTorch uses an available Apple
 Metal (MPS) GPU, then CUDA, otherwise CPU. The resolved device is recorded
@@ -247,9 +311,9 @@ slice. After every epoch, it records deterministic portfolio return, Sharpe,
 probability BCE, and selection coverage. The best calibration checkpoint is
 selected from the saved checkpoints for each seed and is used by evaluation
 and recommendation commands; the selected epoch can be earlier than the final
-epoch. A checkpoint is saved only when the development-year policy account
-value times the selected risk ratio reaches a strict new high for that seed.
-An undefined or non-finite product cannot establish a high. Thus the
+epoch. A checkpoint is saved only when the development-year combined score
+reaches a strict new high for that seed. An undefined or non-finite score
+cannot establish a high. Thus the
 development validation year influences which checkpoints are eligible for
 selection; it is not an independent evaluation.
 
@@ -273,20 +337,22 @@ record retains the full-precision numeric fields and adds the human-readable
 values in a `display` object. `beat_basket` is marked when the selected policy
 risk metric is strictly above the basket, and `new_high_risk` is marked when
 the seed reaches a new development-year maximum. `new_best_value_risk` marks
-the epochs whose full-precision policy value times selected risk ratio is a
-strict new high and whose weights are saved. If no finite product is achieved
+the epochs whose full-precision combined score is a strict new high and whose
+weights are saved. If no finite score is achieved
 for a seed, training fails rather than producing a checkpoint for that seed.
 Resume restarts from the latest saved high, so epochs since that checkpoint
-are repeated. Checkpoints created before the development score was recorded
-cannot be resumed under this policy.
+are repeated. Sortino checkpoints created under the earlier raw-product scoring
+method cannot be resumed with the new method; start a new run instead.
+Checkpoints created before the development score was recorded also cannot be
+resumed under this policy.
 
 The REINFORCE loss also receives a log-compressed episode-level advantage bonus based on
 terminal account growth multiplied by the selected annualized risk metric.
 The configured `risk_adjusted_objective_weight` scales this bonus; set it to
 zero for the original return-to-go-only policy-gradient behavior. The bonus is
 transformed with a signed logarithm to prevent a raw account-value times ratio
-term from dominating the optimizer. Calibration checkpoint ranking uses the
-untransformed `terminal_account_value * risk_ratio` product.
+term from dominating the optimizer. This training bonus is unchanged by the
+square-root checkpoint and calibration scoring change.
 
 For a proposed alternative that caps Sortino's optimization contribution at 3
 while retaining raw diagnostics, see
