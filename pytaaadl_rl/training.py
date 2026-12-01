@@ -18,7 +18,7 @@ from torch.optim import Adam
 from .features import FeatureNormalizer
 from .environment import PortfolioState, mark_to_market, rebalance, realized_reward
 from .policy import SampledAction, StockSelectionPolicy, sample_plackett_luce
-from .selection import Selection
+from .selection import ProbabilityPrediction, Selection, select_probabilities
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,6 +493,8 @@ class ReinforceTrainer:
                     features = decision.stock_features.to(self.device)
                     if self.normalizer is not None:
                         features = self.normalizer.transform(features)
+                    if not isinstance(features, Tensor):
+                        raise TypeError("normalized stock features must be a tensor")
                     if decision.has_execution_data:
                         fill_prices = dict(decision.fill_prices or {})
                         pre_trade = mark_to_market(state, fill_prices)
@@ -508,7 +510,8 @@ class ReinforceTrainer:
                         )
                     else:
                         context = decision.global_context.to(self.device)
-                    probabilities = self.model(features, context)
+                    logits = self.model.forward_logits(features, context)
+                    probabilities = torch.sigmoid(logits)
                     valid = decision.label_mask.to(
                         self.device, dtype=torch.bool
                     )
@@ -525,48 +528,35 @@ class ReinforceTrainer:
                         )
 
                     excluded = set(decision.reward_excluded_symbols)
-                    candidates = []
-                    for index in range(probabilities.numel()):
-                        probability = float(probabilities[index].cpu())
-                        symbol = (
-                            decision.symbols[index]
-                            if decision.symbols
-                            else str(index)
+                    symbols = decision.symbols or tuple(
+                        str(index) for index in range(probabilities.numel())
+                    )
+                    scored = [
+                        (symbol, float(probability), float(logit))
+                        for symbol, probability, logit in zip(
+                            symbols, probabilities.cpu().tolist(),
+                            logits.cpu().tolist(), strict=True,
                         )
-                        if (
-                            probability > minimum_selection_probability
-                            and symbol not in excluded
-                        ):
-                            candidates.append((index, symbol, probability))
-                    ranked = sorted(
-                        candidates, key=lambda item: (-item[2], item[1])
-                    )[: self.config.number_stocks]
-                    selected_count = len(ranked)
+                        if symbol not in excluded
+                    ]
+                    selection = select_probabilities(
+                        ProbabilityPrediction(
+                            {symbol: probability for symbol, probability, _ in scored},
+                            model_version="StockSelectionPolicy",
+                            logits={symbol: logit for symbol, _, logit in scored},
+                        ),
+                        [symbol for symbol, _, _ in scored],
+                        minimum_selection_probability=minimum_selection_probability,
+                        number_stocks=self.config.number_stocks,
+                        decision_date=decision.fill_date,
+                        fill_date=decision.fill_date,
+                    )
+                    selected_count = selection.selected_count
                     selected_counts.append(selected_count)
                     if not selected_count:
                         all_cash_decisions += 1
 
                     if decision.has_execution_data:
-                        symbols = tuple(item[1] for item in ranked)
-                        selected_probabilities = tuple(item[2] for item in ranked)
-                        selection = Selection(
-                            ordered_symbols=symbols,
-                            selected_count=selected_count,
-                            probabilities=selected_probabilities,
-                            conceptual_slot_weights=(
-                                (1.0 / self.config.number_stocks,) * selected_count
-                            ),
-                            cash_slots=self.config.number_stocks - selected_count,
-                            cash_weight=(
-                                (self.config.number_stocks - selected_count)
-                                / self.config.number_stocks
-                            ),
-                            desired_integer_shares=None,
-                            decision_date=decision.fill_date,
-                            fill_date=decision.fill_date,
-                            status="ALL_CASH" if selected_count == 0 else "SELECTED",
-                            number_stocks=self.config.number_stocks,
-                        )
                         result = rebalance(
                             state,
                             selection,

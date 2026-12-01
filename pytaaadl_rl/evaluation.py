@@ -137,13 +137,10 @@ def _predict_selection(
         maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
         repeat_return_atol=config.strategy.repeat_return_atol,
     )
-    if tuple(eligible_symbols) and set(decision.eligible_symbols) != set(eligible_symbols):
-        # The model only scores actual feature-eligible symbols.
-        eligible_symbols = tuple(
-            symbol for symbol in decision.eligible_symbols if symbol in set(eligible_symbols)
-        )
-    else:
-        eligible_symbols = decision.eligible_symbols
+    requested_symbols = set(eligible_symbols)
+    eligible_symbols = tuple(
+        symbol for symbol in decision.eligible_symbols if symbol in requested_symbols
+    )
     features = torch.from_numpy(decision.feature_tensor.astype(np.float32)).to(trainer.device)
     trainer.model.eval()
     with torch.no_grad():
@@ -166,7 +163,14 @@ def _predict_selection(
                 ],
                 dtype=torch.float32,
             )
-        probabilities = trainer.model(normalized, context.to(trainer.device))
+        logits = trainer.model.forward_logits(normalized, context.to(trainer.device))
+        probabilities = torch.sigmoid(logits)
+    raw_logits = {
+        symbol: float(logit)
+        for symbol, logit in zip(
+            decision.eligible_symbols, logits.cpu().tolist(), strict=True
+        )
+    }
     prediction = ProbabilityPrediction(
         {
             symbol: float(probability)
@@ -176,14 +180,20 @@ def _predict_selection(
         },
         model_version=trainer.model.__class__.__name__,
         run_version="checkpoint",
+        logits=raw_logits,
     )
     scoped = {
         symbol: value
         for symbol, value in prediction.probabilities.items()
-        if symbol in set(eligible_symbols)
+        if symbol in requested_symbols
     }
     return select_probabilities(
-        ProbabilityPrediction(scoped, model_version="StockSelectionPolicy", run_version="checkpoint"),
+        ProbabilityPrediction(
+            scoped,
+            model_version="StockSelectionPolicy",
+            run_version="checkpoint",
+            logits={symbol: raw_logits[symbol] for symbol in scoped},
+        ),
         eligible_symbols,
         minimum_selection_probability=config.strategy.minimum_selection_probability,
         number_stocks=config.strategy.number_stocks,

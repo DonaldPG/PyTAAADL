@@ -2,12 +2,13 @@
 
 ## Status and recommendation
 
-Proposal, researched on 2026-12-01; no training behavior or configuration has
-been changed. This is experimental methodology, not financial advice.
+Research and implementation plan, researched on 2026-12-01. The first
+logit-ranking update is implemented; the objective and temperature proposals
+remain unimplemented. This is experimental methodology, not financial advice.
 
 Implementation order:
 
-1. **First update: expose logits and rank by them, only.** Preserve existing
+1. **First update (implemented): expose logits and rank by them, only.** Preserve existing
    probability filtering and training behavior. Do not introduce temperature,
    capped Sortino, or a cash penalty in this update.
 2. **Later update, in a continued or separate session:** cap Sortino's
@@ -28,13 +29,13 @@ Compare caps of 2, 3, and 5 on permitted chronological calibration data.
 qualifying stocks. Assess calibration and consider fitted temperature scaling
 later; temperature is not part of this first implementation.
 
-The [model](../../pytaaadl_rl/policy.py) currently returns sigmoid probabilities.
-The [selector](../../pytaaadl_rl/selection.py) sorts by descending probability
-and then alphabetically by symbol. Distinct large logits can round to identical
+Before this update, the [model](../../pytaaadl_rl/policy.py) returned only
+sigmoid probabilities, and the [selector](../../pytaaadl_rl/selection.py)
+ranked by probability and then alphabetically by symbol. Distinct large logits can round to identical
 `1.0` float32 probabilities, causing the alphabetical tie-breaker to determine
 which stocks fill the available `number_stocks` slots.
 
-Scope of the first code update:
+Scope of the implemented first code update:
 
 1. Expose pre-sigmoid logits while preserving existing probability outputs and
    compatible callers.
@@ -273,8 +274,8 @@ The illustrative objective arithmetic and a constructed float32 PyTorch
 sigmoid/temperature check were executed during the discussion. The latter
 confirmed that logits `20`, `24`, and `28` produced identical `1.0` probabilities
 at `T=1` but distinct probabilities at `T=4`; equal logits still tied. No
-implementation, training, market-data updates, or model selection experiments
-were performed for this proposal.
+training, market-data updates, or model selection experiments were performed
+for this proposal.
 
 ## References consulted
 

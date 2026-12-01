@@ -33,7 +33,9 @@ After the close on the first HDF5 trading session in a month:
 3. Reject a stock when more than five repeated-price, near-zero daily sessions are known by the decision date; completed historical months that exceed the limit are also removed from labels, rewards, and executable account exposure.
 4. Predict each remaining stock's probability of exceeding `threshold_percent` over `horizon_sessions`.
 5. Keep only probabilities strictly greater than `minimum_selection_probability`.
-6. Select the highest-probability `min(K, candidates)` stocks.
+6. Rank qualifying stocks by their pre-sigmoid model logits and select the top
+   `min(K, candidates)`. Equal logits are ordered by symbol. Ranking logits
+   preserves distinctions when sigmoid probabilities round to the same value.
 7. Leave unfilled stock slots in cash.
 8. Execute whole-share targets at the next recorded adjusted close in the backtest.
 
@@ -65,6 +67,8 @@ Training uses:
 - a net log-account-return reward after whole-share allocation and modeled transaction costs.
 
 During evaluation and recommendation, selection is deterministic rather than sampled.
+Previously saved checkpoints are compatible, but their selections can change
+when distinct logits previously produced equal rounded probabilities.
 
 ### Input normalization and regularization
 

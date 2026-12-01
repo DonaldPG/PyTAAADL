@@ -56,6 +56,17 @@ class StockSelectionPolicy(nn.Module):
         eligibility_mask: Tensor | None = None,
     ) -> Tensor:
         """Return raw sigmoid probabilities for the selected eligible rows."""
+        return torch.sigmoid(
+            self.forward_logits(stock_features, global_context, eligibility_mask)
+        )
+
+    def forward_logits(
+        self,
+        stock_features: Tensor,
+        global_context: Tensor,
+        eligibility_mask: Tensor | None = None,
+    ) -> Tensor:
+        """Return pre-sigmoid scores for the selected eligible rows."""
         if stock_features.ndim != 3 or stock_features.shape[-1] != 9:
             raise ValueError("stock_features must have shape (symbols, sessions, 9)")
         if global_context.ndim == 2 and global_context.shape[0] == 1:
@@ -78,10 +89,9 @@ class StockSelectionPolicy(nn.Module):
         global_representation = self.global_projection(
             global_context.to(dtype=stock_features.dtype).reshape(1, 3)
         ).expand(chosen.shape[0], -1)
-        logits = self.probability_head(
+        return self.probability_head(
             torch.cat((stock_representation, global_representation), dim=-1)
         ).squeeze(-1)
-        return torch.sigmoid(logits)
 
 
 @dataclass(frozen=True, slots=True)

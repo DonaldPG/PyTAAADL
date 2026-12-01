@@ -350,6 +350,34 @@ def test_progress_comparison_uses_full_basket_and_historical_policy_features(
     assert policy["last_fill_date"] == basket["last_fill_date"]
 
 
+def test_inference_ranks_logits_after_scoping_eligible_symbols(
+    tmp_path, synthetic_panel, monkeypatch
+) -> None:
+    config = _config(tmp_path)
+    config = replace(config, strategy=replace(config.strategy, number_stocks=2))
+    trainer = ReinforceTrainer(StockSelectionPolicy(), TrainingConfig(device="cpu"))
+    monkeypatch.setattr(
+        trainer.model, "forward_logits",
+        lambda features, context: torch.tensor([20.0, 30.0, 24.0, 28.0]),
+    )
+    decision = SimpleNamespace(
+        eligible_symbols=synthetic_panel.symbols,
+        feature_tensor=np.zeros((4, 4, 9), dtype=np.float32),
+    )
+    selection = evaluation._predict_selection(
+        trainer, synthetic_panel, config, synthetic_panel.dates[1],
+        synthetic_panel.dates[2], ("AAPL", "NVDA", "TSLA"),
+        prepared_decision=decision,
+    )
+    assert selection.ordered_symbols == ("TSLA", "NVDA")
+    assert selection.probabilities == (1.0, 1.0)
+    empty_selection = evaluation._predict_selection(
+        trainer, synthetic_panel, config, synthetic_panel.dates[1],
+        synthetic_panel.dates[2], (), prepared_decision=decision,
+    )
+    assert empty_selection.all_cash
+
+
 def test_training_emits_epoch_inference_comparison(
     tmp_path, synthetic_panel, monkeypatch, capsys
 ) -> None:

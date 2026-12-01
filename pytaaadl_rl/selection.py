@@ -17,6 +17,7 @@ class ProbabilityPrediction:
     probabilities: Mapping[str, float]
     model_version: str
     run_version: str = ""
+    logits: Mapping[str, float] | None = None
 
     def __post_init__(self) -> None:
         normalized: dict[str, float] = {}
@@ -31,6 +32,21 @@ class ProbabilityPrediction:
         object.__setattr__(
             self, "probabilities", MappingProxyType(dict(sorted(normalized.items())))
         )
+        if self.logits is not None:
+            normalized_logits: dict[str, float] = {}
+            for raw_symbol, raw_logit in self.logits.items():
+                symbol = canonical_symbol(raw_symbol)
+                if symbol in normalized_logits:
+                    raise MarketDataError(f"duplicate logit symbol {symbol}")
+                logit = float(raw_logit)
+                if not isfinite(logit):
+                    raise MarketDataError(f"invalid logit for {symbol}: {logit}")
+                normalized_logits[symbol] = logit
+            if normalized_logits.keys() != normalized.keys():
+                raise MarketDataError("logit symbols must match probability symbols")
+            object.__setattr__(
+                self, "logits", MappingProxyType(dict(sorted(normalized_logits.items())))
+            )
         if not self.model_version:
             raise ValueError("model_version cannot be empty")
 
@@ -131,7 +147,11 @@ def select_probabilities(
         for symbol in eligible
         if prediction.probabilities[symbol] > minimum_selection_probability
     ]
-    candidates.sort(key=lambda item: (-item[1], item[0]))
+    logits = prediction.logits
+    if logits is None:
+        candidates.sort(key=lambda item: (-item[1], item[0]))
+    else:
+        candidates.sort(key=lambda item: (-logits[item[0]], item[0]))
     chosen = candidates[: min(number_stocks, len(candidates))]
     symbols = tuple(symbol for symbol, _ in chosen)
     probabilities = tuple(probability for _, probability in chosen)

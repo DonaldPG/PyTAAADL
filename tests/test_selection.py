@@ -29,6 +29,34 @@ def test_probability_ties_are_broken_by_symbol() -> None:
     assert selection.symbols == ("AAA", "ZZZ")
 
 
+def test_logits_rank_saturated_probabilities_and_respect_threshold() -> None:
+    prediction = ProbabilityPrediction(
+        {"AAA": 1.0, "BBB": 1.0, "CCC": 1.0, "DDD": 1.0, "LOW": 0.5},
+        model_version="fixture",
+        logits={"AAA": 20.0, "BBB": 28.0, "CCC": 24.0, "DDD": 28.0, "LOW": 99.0},
+    )
+    selection = select_probabilities(prediction, list(prediction.probabilities), number_stocks=3)
+    assert selection.symbols == ("BBB", "DDD", "CCC")
+    assert selection.probabilities == (1.0, 1.0, 1.0)
+
+
+def test_logits_preserve_ordinary_probability_order() -> None:
+    prediction = ProbabilityPrediction(
+        {"A": 0.6, "B": 0.8, "C": 0.7},
+        model_version="fixture",
+        logits={"A": math.log(1.5), "B": math.log(4.0), "C": math.log(7 / 3)},
+    )
+    assert select_probabilities(prediction, ["A", "B", "C"], number_stocks=2).symbols == (
+        "B", "C"
+    )
+
+
+@pytest.mark.parametrize("logits", [{"A": math.inf}, {"B": 2.0}, {"a": 1.0, " A ": 2.0}])
+def test_invalid_or_misaligned_logits_are_run_errors(logits: dict[str, float]) -> None:
+    with pytest.raises(MarketDataError):
+        ProbabilityPrediction({"A": 0.9}, model_version="fixture", logits=logits)
+
+
 def test_no_candidate_is_successful_all_cash() -> None:
     prediction = ProbabilityPrediction(
         {"A": 0.1, "B": 0.5}, model_version="fixture"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date
 
 import torch
 import pytest
@@ -108,6 +109,17 @@ def test_policy_has_raw_sigmoid_output_for_each_eligible_symbol() -> None:
 
     assert probabilities.shape == (3,)
     assert ((probabilities >= 0) & (probabilities <= 1)).all()
+
+
+def test_policy_exposes_logits_with_matching_masked_probabilities() -> None:
+    model = StockSelectionPolicy()
+    features = torch.randn(4, 6, 9)
+    context = torch.tensor([0.2, 0.9, 0.1])
+    mask = torch.tensor([True, False, True, True])
+    logits = model.forward_logits(features, context, mask)
+    torch.testing.assert_close(model(features, context, mask), torch.sigmoid(logits))
+    torch.testing.assert_close(logits, model.forward_logits(features, context)[mask])
+    assert model.forward_logits(features, context, torch.zeros(4, dtype=torch.bool)).shape == (0,)
 
 
 def test_causal_convolution_does_not_observe_future_positions() -> None:
@@ -264,6 +276,42 @@ def test_calibration_metrics_are_inference_only_and_measure_coverage() -> None:
     assert metrics["risk_metric"] == "sortino"
     assert "risk_adjusted_objective" in metrics
     assert trainer.checkpoint_hash() == before
+
+
+def test_calibration_selects_by_logits_after_probability_and_exclusion_filters(monkeypatch) -> None:
+    trainer = ReinforceTrainer(
+        StockSelectionPolicy(),
+        TrainingConfig(seed=4, number_stocks=2, commission_bps=0.0, slippage_bps=0.0),
+    )
+    monkeypatch.setattr(
+        trainer.model, "forward_logits",
+        lambda features, context: torch.tensor([20.0, 28.0, 24.0, 30.0]),
+    )
+    decision = TrainingDecision(
+        stock_features=torch.zeros(4, 4, 9),
+        global_context=torch.zeros(3),
+        labels=torch.ones(4),
+        label_mask=torch.ones(4, dtype=torch.bool),
+        reward=0.0,
+        symbols=("AAA", "BBB", "CCC", "DDD"),
+        fill_date=date(2020, 1, 2),
+        next_fill_date=date(2020, 2, 3),
+        fill_prices={"AAA": 10.0, "BBB": 10.0, "CCC": 10.0, "DDD": 10.0},
+        next_fill_prices={"AAA": 10.0, "BBB": 10.0, "CCC": 10.0, "DDD": 10.0},
+        reward_excluded_symbols=("DDD",),
+    )
+    from pytaaadl_rl import training
+
+    original = training.rebalance
+    selected = []
+
+    def capture(state, selection, *args, **kwargs):
+        selected.append(selection.ordered_symbols)
+        return original(state, selection, *args, **kwargs)
+
+    monkeypatch.setattr(training, "rebalance", capture)
+    trainer.evaluate_calibration(((decision,),), minimum_selection_probability=0.5)
+    assert selected == [("BBB", "CCC")]
 
 
 def test_fixed_seed_reproduces_training_and_checkpoint_hash() -> None:
