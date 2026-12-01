@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from pytaaadl_rl.features import (
+    build_monthly_decision,
+    contiguous_history_eligible,
+    monthly_decision_indexes,
+    threshold_labels,
+)
+from pytaaadl_rl.splits import PseudoPricePanel, contiguous_segments
+
+
+def test_omitted_session_creates_two_segments_and_resets_pseudo(
+    synthetic_panel,
+) -> None:
+    short = replace(
+        synthetic_panel,
+        dates=synthetic_panel.dates[:5],
+        adjusted_close=synthetic_panel.adjusted_close[:5, :2].copy(),
+        symbols=synthetic_panel.symbols[:2],
+    )
+    pseudo = PseudoPricePanel.from_market_panel(
+        short, permitted_sessions=(True, True, False, True, True)
+    )
+
+    assert [(part.start, part.stop) for part in pseudo.segments] == [
+        (0, 1),
+        (3, 4),
+    ]
+    assert pseudo.prices[0].tolist() == [100.0, 100.0]
+    assert np.isnan(pseudo.prices[2]).all()
+    assert pseudo.prices[3].tolist() == [100.0, 100.0]
+    assert pseudo.prices[4, 0] == pytest.approx(
+        100.0 * (short.adjusted_close[4, 0] / short.adjusted_close[3, 0])
+    )
+    assert pseudo.prices[4, 1] != pseudo.prices[1, 1] * (
+        short.adjusted_close[4, 1] / short.adjusted_close[2, 1]
+    )
+
+
+def test_contiguous_segments_reject_empty_cross_boundary_chaining() -> None:
+    assert [(x.start, x.stop) for x in contiguous_segments(6, [1, 1, 0, 0, 1, 1])] == [
+        (0, 1),
+        (4, 5),
+    ]
+
+
+def test_original_history_warmup_and_no_gap_crossing(synthetic_panel) -> None:
+    permitted = np.ones(len(synthetic_panel.dates), dtype=bool)
+    omission = 300
+    permitted[omission] = False
+
+    before = omission - 1
+    immediately_after = omission + 1
+    after_warmup = omission + 254
+    assert contiguous_history_eligible(
+        synthetic_panel, before, 2, permitted_sessions=permitted
+    )
+    assert not contiguous_history_eligible(
+        synthetic_panel, immediately_after, 2, permitted_sessions=permitted
+    )
+    assert not contiguous_history_eligible(
+        synthetic_panel, after_warmup - 1, 2, permitted_sessions=permitted
+    )
+    assert contiguous_history_eligible(
+        synthetic_panel, after_warmup, 2, permitted_sessions=permitted
+    )
+
+    resumed = build_monthly_decision(
+        synthetic_panel, after_warmup, 2, permitted_sessions=permitted
+    )
+    assert resumed.feature_tensor.shape[1:] == (2, 9)
+    assert 0 < resumed.feature_tensor.shape[0] <= 4
+    assert np.isfinite(resumed.feature_tensor).all()
+
+
+def test_monthly_indexes_labels_use_exact_next_sessions(synthetic_panel) -> None:
+    decision, fill = monthly_decision_indexes(synthetic_panel)[1]
+    horizon = 21
+    samples = threshold_labels(synthetic_panel, horizon, threshold=0.0)
+    sample = next(item for item in samples if item.decision_date == synthetic_panel.dates[decision])
+
+    assert sample.fill_date == synthetic_panel.dates[fill]
+    assert sample.endpoint_date == synthetic_panel.dates[fill + horizon]
+    expected = synthetic_panel.adjusted_close[fill + horizon, 0] / (
+        synthetic_panel.adjusted_close[fill, 0]
+    ) - 1.0
+    assert sample.labels["AAPL"] == float(expected >= 0.0)
+
+
+def test_label_interval_cannot_cross_omission(synthetic_panel) -> None:
+    permitted = np.ones(len(synthetic_panel.dates), dtype=bool)
+    permitted[320] = False
+    regular = threshold_labels(synthetic_panel, 21, 0.0)
+    purged = threshold_labels(
+        synthetic_panel, 21, 0.0, permitted_sessions=permitted
+    )
+    regular_dates = {sample.decision_date for sample in regular}
+    purged_dates = {sample.decision_date for sample in purged}
+    assert purged_dates < regular_dates

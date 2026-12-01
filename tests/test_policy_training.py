@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import torch
+
+from pytaaadl_rl.features import FeatureNormalizer
+from pytaaadl_rl.policy import (
+    StockSelectionPolicy,
+    plackett_luce_log_probability,
+    sample_plackett_luce,
+)
+from pytaaadl_rl.training import (
+    ReinforceTrainer,
+    TrainingConfig,
+    TrainingDecision,
+    masked_bce,
+    return_to_go,
+    training_smoke_test,
+)
+
+
+def test_normalizer_fits_all_training_observations_only() -> None:
+    train = torch.tensor(
+        [
+            [[1.0] * 9, [3.0] * 9],
+            [[5.0] * 9, [7.0] * 9],
+        ],
+        dtype=torch.float32,
+    )
+    validation = torch.tensor([[[9.0] * 9]], dtype=torch.float32)
+
+    normalizer = FeatureNormalizer.fit(train)
+    transformed = normalizer(validation)
+
+    assert normalizer.mean.tolist() == [4.0] * 9
+    assert torch.isfinite(transformed).all()
+    assert transformed[0, 0, 0] > 2.0
+
+
+def test_policy_has_raw_sigmoid_output_for_each_eligible_symbol() -> None:
+    torch.manual_seed(3)
+    model = StockSelectionPolicy()
+    features = torch.randn(4, 6, 9)
+    probabilities = model(
+        features,
+        torch.tensor([0.2, 0.9, 0.1]),
+        torch.tensor([True, False, True, True]),
+    )
+
+    assert probabilities.shape == (3,)
+    assert ((probabilities >= 0) & (probabilities <= 1)).all()
+
+
+def test_plackett_luce_exact_probability_and_strict_threshold() -> None:
+    probabilities = torch.tensor([0.1, 0.2, 0.7], dtype=torch.float64)
+    expected = 0.7 / (0.1 + 0.2 + 0.7) * (0.2 / (0.1 + 0.2))
+    actual = torch.exp(plackett_luce_log_probability(probabilities, (2, 1)))
+
+    assert actual.item() == expected
+    no_cash = sample_plackett_luce(
+        torch.tensor([0.1, 0.5]), number_stocks=2
+    )
+    assert no_cash.all_cash
+    assert no_cash.log_probability.item() == 0.0
+
+
+def test_plackett_luce_seed_reproduces_sampled_order() -> None:
+    probabilities = torch.tensor([0.51, 0.52, 0.53, 0.99])
+    first = sample_plackett_luce(
+        probabilities,
+        number_stocks=3,
+        generator=torch.Generator().manual_seed(11),
+    )
+    second = sample_plackett_luce(
+        probabilities,
+        number_stocks=3,
+        generator=torch.Generator().manual_seed(11),
+    )
+
+    assert first.ordered_indexes == second.ordered_indexes
+
+
+def test_reinforce_loss_helpers_and_checkpoint_are_finite() -> None:
+    config = TrainingConfig(
+        seed=7,
+        batch_size=4,
+        number_stocks=2,
+        probability_loss_weight=1.0,
+    )
+    model = StockSelectionPolicy()
+    trainer = ReinforceTrainer(model, config)
+    decision = TrainingDecision(
+        stock_features=torch.arange(4 * 5 * 9, dtype=torch.float32).reshape(4, 5, 9)
+        / 100.0,
+        global_context=torch.tensor([0.5, 1.0, 0.0]),
+        labels=torch.tensor([1.0, 0.0, 1.0, 0.0]),
+        label_mask=torch.tensor([True, True, True, False]),
+        reward=0.02,
+    )
+
+    result = trainer.train_episodes(((decision,),))
+    payload = trainer.checkpoint()
+
+    assert return_to_go([1.0, 2.0], 0.5).tolist() == [2.0, 2.0]
+    assert torch.isfinite(
+        masked_bce(torch.tensor([0.2, 0.8]), torch.tensor([0.0, 1.0]))
+    )
+    assert torch.isfinite(result.loss)
+    assert result.grad_norm >= 0
+    assert payload["model_state_dict"]
+    assert payload["normalizer"] is None
+
+
+def test_fixed_seed_reproduces_training_and_checkpoint_hash() -> None:
+    def run() -> tuple[tuple[int, ...], str]:
+        config = TrainingConfig(
+            seed=19,
+            number_stocks=1,
+            minimum_selection_probability=0.0,
+            batch_size=1,
+        )
+        trainer = ReinforceTrainer(StockSelectionPolicy(), config)
+        decision = TrainingDecision(
+            stock_features=torch.randn(3, 4, 9),
+            global_context=torch.zeros(3),
+            labels=torch.tensor([0.0, 1.0, 0.0]),
+            label_mask=torch.ones(3, dtype=torch.bool),
+            reward=0.05,
+        )
+        result = trainer.train_episodes(((decision,),))
+        return result.actions[0].ordered_indexes, trainer.checkpoint_hash()
+
+    assert run() == run()
+
+
+def test_tiny_training_smoke_has_finite_updates() -> None:
+    features = torch.randn(4, 8, 9)
+    labels = torch.tensor([1.0, 0.0, 1.0, 0.0])
+
+    result = training_smoke_test(
+        stock_features=features,
+        labels=labels,
+        epochs=3,
+        config=TrainingConfig(
+            seed=2,
+            batch_size=1,
+            number_stocks=2,
+            minimum_selection_probability=0.0,
+            l2_weight=0.0,
+        ),
+    )
+
+    assert torch.isfinite(result.loss)
+    assert torch.isfinite(result.probability_bce)

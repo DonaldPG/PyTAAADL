@@ -138,4 +138,10 @@ Both agents agree the plan can guide autonomous Copilot implementation:
 - Scope of approval: software implementation from the planning document and branch.
 - Excluded from approval: claims of trading profitability, statistical investment significance, or suitability for real-money use.
 
+## Post-approval clarification: repeated-price months
+
+The user identified a local-HDF5 convention: repeated values can mean the stock is untraded, out of the S&P 500, or missing, producing zero daily return. The approved plan is updated so a stock with more than five repeated-price sessions in a calendar month is unavailable for that entire month. It is excluded from features, labels, actions, losses, and portfolio reward. Existing holdings are liquidated at the next valid fill so repeated prices do not falsely support traded account value.
+
+This clarification narrows eligibility and does not change the approved selection, whole-share, cash, or omitted-year contracts.
+
 The reviewer confirmed resolution of strict probability filtering, up-to-`K` selection, whole shares, cash and `ALL_CASH`, feature warmup, `uv` packaging, network inputs, dirty-source identity, pseudo-price/active-price definitions, segment resets, and no cross-boundary calculations.

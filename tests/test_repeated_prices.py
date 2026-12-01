@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+
+from pytaaadl_rl.baselines import lexicographic_top_k, no_trade
+from pytaaadl_rl.environment import run_monthly_backtest
+from pytaaadl_rl.features import (
+    build_monthly_decision,
+    eligibility_at_decision,
+    monthly_decision_indexes,
+    threshold_labels,
+)
+
+
+def _repeat_excluded_panel(panel):
+    matrix = panel.adjusted_close.copy()
+    for column, rate in enumerate((0.001, 0.002, -0.001, 0.003)):
+        matrix[:, column] = 100.0 * np.power(1.0 + rate, np.arange(len(panel.dates)))
+    decision = None
+    original_exclusions = panel.repeated_price_month_exclusions()
+    for candidate, _fill in monthly_decision_indexes(panel):
+        if candidate < 280:
+            continue
+        month = (panel.dates[candidate].year, panel.dates[candidate].month)
+        previous = (
+            (month[0] - 1, 12) if month[1] == 1 else (month[0], month[1] - 1)
+        )
+        if (*previous, "AAPL") in original_exclusions:
+            continue
+        indexes = [
+            index
+            for index, value in enumerate(panel.dates)
+            if (value.year, value.month) == month
+        ]
+        if len(indexes) >= 8:
+            decision = candidate
+            break
+    assert decision is not None
+    month_indexes = [
+        index
+        for index, value in enumerate(panel.dates)
+        if value.year == panel.dates[decision].year
+        and value.month == panel.dates[decision].month
+    ]
+    first = month_indexes[1]
+    matrix[first : first + 6, panel.symbols.index("AAPL")] = matrix[first - 1, panel.symbols.index("AAPL")]
+    return replace(panel, adjusted_close=matrix), decision
+
+
+def test_six_repeat_sessions_exclude_stock_from_decision_and_labels(
+    synthetic_panel,
+) -> None:
+    panel, decision_index = _repeat_excluded_panel(synthetic_panel)
+    exclusions = panel.repeated_price_month_exclusions()
+
+    assert (
+        panel.dates[decision_index].year,
+        panel.dates[decision_index].month,
+        "AAPL",
+    ) in exclusions
+    monthly = build_monthly_decision(panel, decision_index, 20)
+    assert panel.repeated_price_month_exclusions(
+        through_date=panel.dates[decision_index]
+    ) == {}
+    # Six repeats lie after the first-day action signal, so action eligibility
+    # is intentionally causal and still includes the stock.
+    assert "AAPL" in eligibility_at_decision(panel, decision_index, 20)
+    label = next(
+        sample
+        for sample in threshold_labels(panel, 21, 0.0)
+        if sample.decision_date == panel.dates[decision_index]
+    )
+    assert "AAPL" not in label.labels
+
+
+def test_repeat_exclusion_liquidates_existing_holding_next_fill(
+    synthetic_panel,
+) -> None:
+    panel, decision_index = _repeat_excluded_panel(synthetic_panel)
+    excluded_month = (
+        panel.dates[decision_index].year,
+        panel.dates[decision_index].month,
+    )
+
+    def choose(decision_date, fill_date, eligible):
+        if (decision_date.year, decision_date.month) == excluded_month:
+            return no_trade(
+                eligible, 1, decision_date=decision_date, fill_date=fill_date
+            )
+        if "AAPL" in eligible:
+            return lexicographic_top_k(
+                ("AAPL",), 1, decision_date=decision_date, fill_date=fill_date
+            )
+        return no_trade(
+            eligible, 1, decision_date=decision_date, fill_date=fill_date
+        )
+
+    results = run_monthly_backtest(panel, choose, number_stocks=1)
+    result = next(
+        item
+        for item in results
+        if item.selection.decision_date == panel.dates[decision_index]
+    )
+    # This monthly fill occurs before the six-repeat condition is known.
+    assert result.selection.status == "ALL_CASH"
+    assert result.reward is not None

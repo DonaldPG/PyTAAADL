@@ -1,0 +1,152 @@
+"""Normative strict-threshold probability selection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from math import isfinite
+from operator import index
+from types import MappingProxyType
+from typing import Mapping, Sequence
+
+from .data import MarketDataError, canonical_symbol
+
+
+@dataclass(frozen=True, slots=True)
+class ProbabilityPrediction:
+    probabilities: Mapping[str, float]
+    model_version: str
+    run_version: str = ""
+
+    def __post_init__(self) -> None:
+        normalized: dict[str, float] = {}
+        for raw_symbol, raw_probability in self.probabilities.items():
+            symbol = canonical_symbol(raw_symbol)
+            if symbol in normalized:
+                raise MarketDataError(f"duplicate predicted symbol {symbol}")
+            probability = float(raw_probability)
+            if not isfinite(probability) or probability < 0 or probability > 1:
+                raise MarketDataError(f"invalid probability for {symbol}: {probability}")
+            normalized[symbol] = probability
+        object.__setattr__(
+            self, "probabilities", MappingProxyType(dict(sorted(normalized.items())))
+        )
+        if not self.model_version:
+            raise ValueError("model_version cannot be empty")
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    ordered_symbols: tuple[str, ...]
+    selected_count: int
+    probabilities: tuple[float, ...]
+    conceptual_slot_weights: tuple[float, ...]
+    cash_slots: int
+    cash_weight: float
+    desired_integer_shares: Mapping[str, int] | None
+    decision_date: date | None
+    fill_date: date | None
+    status: str
+    number_stocks: int
+
+    def __post_init__(self) -> None:
+        if self.number_stocks < 1:
+            raise ValueError("number_stocks must be positive")
+        normalized = tuple(canonical_symbol(symbol) for symbol in self.ordered_symbols)
+        if normalized != self.ordered_symbols or len(set(normalized)) != len(normalized):
+            raise MarketDataError("selected symbols must be canonical and unique")
+        if self.selected_count != len(self.ordered_symbols):
+            raise ValueError("selected_count does not match ordered symbols")
+        if self.selected_count > self.number_stocks:
+            raise ValueError("selected_count exceeds number_stocks")
+        if len(self.probabilities) != self.selected_count:
+            raise ValueError("one probability is required per selected symbol")
+        if len(self.conceptual_slot_weights) != self.selected_count:
+            raise ValueError("one conceptual slot weight is required per selection")
+        if any(
+            not isfinite(probability) or probability < 0 or probability > 1
+            for probability in self.probabilities
+        ):
+            raise MarketDataError("selected probabilities must be finite and in [0, 1]")
+        if any(not isfinite(weight) or weight < 0 for weight in self.conceptual_slot_weights):
+            raise MarketDataError("conceptual slot weights must be finite and nonnegative")
+        if self.cash_slots < 0:
+            raise ValueError("cash_slots cannot be negative")
+        if self.cash_slots + self.selected_count != self.number_stocks:
+            raise ValueError("selected and cash slots must sum to number_stocks")
+        if not isfinite(self.cash_weight) or abs(
+            self.cash_weight - self.cash_slots / self.number_stocks
+        ) > 1e-12:
+            raise ValueError("cash_weight does not match cash_slots")
+        if self.desired_integer_shares is not None:
+            desired: dict[str, int] = {}
+            for symbol, quantity in self.desired_integer_shares.items():
+                normalized_symbol = canonical_symbol(symbol)
+                try:
+                    normalized_quantity = index(quantity)
+                except TypeError as exc:
+                    raise MarketDataError(
+                        "desired shares must be nonnegative integers"
+                    ) from exc
+                if normalized_quantity < 0:
+                    raise MarketDataError("desired shares must be nonnegative integers")
+                desired[normalized_symbol] = normalized_quantity
+            object.__setattr__(self, "desired_integer_shares", MappingProxyType(desired))
+
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        return self.ordered_symbols
+
+    @property
+    def all_cash(self) -> bool:
+        return self.status == "ALL_CASH"
+
+
+def select_probabilities(
+    prediction: ProbabilityPrediction,
+    eligible_symbols: Sequence[str],
+    *,
+    minimum_selection_probability: float = 0.5,
+    number_stocks: int = 7,
+    decision_date: date | None = None,
+    fill_date: date | None = None,
+) -> Selection:
+    """Apply the stable, strict-threshold top-K rule from the plan."""
+    if number_stocks < 1:
+        raise ValueError("number_stocks must be positive")
+    if not isfinite(minimum_selection_probability):
+        raise ValueError("minimum_selection_probability must be finite")
+    eligible = tuple(sorted(canonical_symbol(symbol) for symbol in eligible_symbols))
+    if len(eligible) != len(set(eligible)):
+        raise MarketDataError("eligible symbols contain duplicates")
+    missing = sorted(set(eligible) - set(prediction.probabilities))
+    if missing:
+        raise MarketDataError(f"missing probability predictions for {', '.join(missing)}")
+    extra = sorted(set(prediction.probabilities) - set(eligible))
+    if extra:
+        raise MarketDataError(f"probabilities include ineligible symbols: {', '.join(extra)}")
+
+    candidates = [
+        (symbol, prediction.probabilities[symbol])
+        for symbol in eligible
+        if prediction.probabilities[symbol] > minimum_selection_probability
+    ]
+    candidates.sort(key=lambda item: (-item[1], item[0]))
+    chosen = candidates[: min(number_stocks, len(candidates))]
+    symbols = tuple(symbol for symbol, _ in chosen)
+    probabilities = tuple(probability for _, probability in chosen)
+    selected_count = len(symbols)
+    cash_slots = number_stocks - selected_count
+    return Selection(
+        ordered_symbols=symbols,
+        selected_count=selected_count,
+        probabilities=probabilities,
+        conceptual_slot_weights=tuple(1.0 / number_stocks for _ in symbols),
+        cash_slots=cash_slots,
+        cash_weight=cash_slots / number_stocks,
+        desired_integer_shares=None,
+        decision_date=decision_date,
+        fill_date=fill_date,
+        status="ALL_CASH" if selected_count == 0 else "SELECTED",
+        number_stocks=number_stocks,
+    )

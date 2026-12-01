@@ -1,0 +1,576 @@
+"""Policy, baseline, recommendation, and report evaluation surfaces."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date
+from math import sqrt
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import torch
+
+from .artifacts import RunManifest, atomic_write_json, load_manifest
+from .baselines import (
+    eligible_universe_equal_weight,
+    lexicographic_top_k,
+    momentum_12_1,
+    no_trade,
+    random_top_k,
+)
+from .config import ExperimentConfig, config_from_dict
+from .data import MarketDataError, MarketPanel, load_market_panel
+from .environment import (
+    PortfolioState,
+    StepResult,
+    mark_to_market,
+    run_monthly_backtest,
+)
+from .experiments import (
+    _split_masks,
+    build_training_decisions,
+    choose_withheld_symbols,
+    load_trainer_checkpoint,
+    resolve_year_split,
+)
+from .features import build_monthly_decision, monthly_decision_indexes
+from .selection import (
+    ProbabilityPrediction,
+    Selection,
+    select_probabilities,
+)
+from .splits import PseudoPricePanel
+
+
+def account_metrics(
+    results: Sequence[StepResult], initial_account_value: float
+) -> dict[str, Any]:
+    if not results:
+        raise MarketDataError("evaluation has no executable monthly decisions")
+    values = np.asarray(
+        [result.account_value_after for result in results], dtype=np.float64
+    )
+    rewards = np.asarray(
+        [result.reward for result in results if result.reward is not None],
+        dtype=np.float64,
+    )
+    terminal = float(values[-1])
+    total_return = terminal / initial_account_value - 1.0
+    drawdown = values / np.maximum.accumulate(
+        np.concatenate(([initial_account_value], values))
+    )[1:] - 1.0
+    monthly = np.expm1(rewards)
+    annualized_return = (
+        (terminal / initial_account_value) ** (12.0 / max(1, len(values))) - 1.0
+    )
+    volatility = (
+        float(monthly.std(ddof=1) * sqrt(12.0)) if monthly.size > 1 else 0.0
+    )
+    mean = float(monthly.mean()) if monthly.size else 0.0
+    std = float(monthly.std(ddof=1)) if monthly.size > 1 else 0.0
+    downside = monthly[monthly < 0]
+    downside_deviation = (
+        float(downside.std(ddof=1) * sqrt(12.0)) if downside.size > 1 else 0.0
+    )
+    average_holdings = float(
+        np.mean([len(result.state.shares) for result in results])
+    )
+    return {
+        "decision_count": len(results),
+        "terminal_account_value": terminal,
+        "cumulative_return": float(total_return),
+        "annualized_return": float(annualized_return),
+        "annualized_volatility": volatility,
+        "maximum_drawdown": float(drawdown.min()) if drawdown.size else 0.0,
+        "sharpe_ratio": float(mean / std * sqrt(12.0)) if std else 0.0,
+        "sortino_ratio": (
+            float(mean * 12.0 / downside_deviation)
+            if downside_deviation
+            else 0.0
+        ),
+        "average_holdings": average_holdings,
+        "average_turnover": float(np.mean([item.turnover for item in results])),
+        "cumulative_costs": float(
+            results[-1].state.cumulative_costs if results else 0.0
+        ),
+        "monthly_returns": monthly.tolist(),
+        "all_cash_decisions": sum(
+            result.status == "ALL_CASH" for result in results
+        ),
+        "account_values": values.tolist(),
+    }
+
+
+def _panel_from_config(config: ExperimentConfig) -> MarketPanel:
+    return load_market_panel(
+        config.data.hdf5_path,
+        key=config.data.hdf5_key,
+        symbols_path=config.data.symbols_path,
+    )
+
+
+def _predict_selection(
+    trainer: Any,
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    decision_date: date,
+    fill_date: date,
+    eligible_symbols: Sequence[str],
+    *,
+    permitted: np.ndarray | None = None,
+    withheld: Sequence[str] = (),
+    portfolio_state: PortfolioState | None = None,
+    prior_turnover: float = 0.0,
+) -> Selection:
+    try:
+        decision_index = panel.dates.index(decision_date)
+    except ValueError as exc:
+        raise MarketDataError("decision date is not an HDF5 session") from exc
+    decision = build_monthly_decision(
+        panel,
+        decision_index,
+        config.strategy.lookback_sessions,
+        permitted_sessions=permitted,
+        withheld_symbols=withheld,
+        maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+        repeat_return_atol=config.strategy.repeat_return_atol,
+    )
+    if tuple(eligible_symbols) and set(decision.eligible_symbols) != set(eligible_symbols):
+        # The model only scores actual feature-eligible symbols.
+        eligible_symbols = tuple(
+            symbol for symbol in decision.eligible_symbols if symbol in set(eligible_symbols)
+        )
+    else:
+        eligible_symbols = decision.eligible_symbols
+    features = torch.from_numpy(decision.feature_tensor.astype(np.float32))
+    trainer.model.eval()
+    with torch.no_grad():
+        normalized = (
+            trainer.normalizer.transform(features)
+            if trainer.normalizer is not None
+            else features
+        )
+        if portfolio_state is None:
+            context = torch.tensor([1.0, 1.0, prior_turnover])
+        else:
+            denominator = max(
+                portfolio_state.account_value, portfolio_state.cash, 1.0
+            )
+            context = torch.tensor(
+                [
+                    portfolio_state.cash / denominator,
+                    len(eligible_symbols) / max(1, len(panel.universe_symbols)),
+                    prior_turnover,
+                ],
+                dtype=torch.float32,
+            )
+        probabilities = trainer.model(normalized, context)
+    prediction = ProbabilityPrediction(
+        {
+            symbol: float(probability)
+            for symbol, probability in zip(
+                decision.eligible_symbols, probabilities.tolist(), strict=True
+            )
+        },
+        model_version=trainer.model.__class__.__name__,
+        run_version="checkpoint",
+    )
+    scoped = {
+        symbol: value
+        for symbol, value in prediction.probabilities.items()
+        if symbol in set(eligible_symbols)
+    }
+    return select_probabilities(
+        ProbabilityPrediction(scoped, model_version="StockSelectionPolicy", run_version="checkpoint"),
+        eligible_symbols,
+        minimum_selection_probability=config.strategy.minimum_selection_probability,
+        number_stocks=config.strategy.number_stocks,
+        decision_date=decision_date,
+        fill_date=fill_date,
+    )
+
+
+def evaluate_run(
+    artifact_root: str | Path,
+    run_id: str,
+    *,
+    include_holdout: bool = False,
+) -> dict[str, Any]:
+    run_dir = Path(artifact_root).resolve() / run_id
+    manifest = load_manifest(run_dir)
+    if manifest.software_status != "completed":
+        raise RuntimeError("evaluation requires a completed run")
+    config = config_from_dict(manifest.resolved_config)
+    if include_holdout:
+        if not config.artifacts.holdout_approved:
+            raise ValueError("holdout evaluation requires holdout_approved=true")
+        if manifest.git_dirty:
+            raise ValueError("dirty-source runs cannot evaluate the locked holdout")
+        role = "holdout"
+    else:
+        role = "validation"
+    panel = _panel_from_config(config)
+    train_mask, validation_mask, holdout_mask = _split_masks(
+        panel,
+        validation_year=int(manifest.split["validation_year"]),
+        locked_years=tuple(manifest.split["locked_holdout"]),
+        horizon=config.strategy.horizon_sessions,
+        split_mode=config.training.split_mode,
+    )
+    del train_mask
+    permitted = holdout_mask if include_holdout else validation_mask
+    feature_permitted = (
+        np.ones(len(panel.dates), dtype=bool)
+        if include_holdout
+        else np.logical_not(holdout_mask)
+    )
+    pseudo = panel.adjusted_close if include_holdout else PseudoPricePanel.from_market_panel(
+        panel, feature_permitted
+    ).prices
+    per_seed: dict[str, dict[str, Any]] = {}
+    primary_metrics: dict[str, Any] | None = None
+    primary_payload: dict[str, Any] | None = None
+    for seed in dict.fromkeys(config.training.seeds):
+        trainer, payload = load_trainer_checkpoint(
+            run_dir, manifest, seed=seed
+        )
+
+        def choose_state(
+            decision_date: date,
+            fill_date: date,
+            eligible: tuple[str, ...],
+            state: PortfolioState,
+            turnover: float,
+        ) -> Selection:
+            return _predict_selection(
+                trainer,
+                panel,
+                config,
+                decision_date,
+                fill_date,
+                eligible,
+                permitted=feature_permitted,
+                portfolio_state=state,
+                prior_turnover=turnover,
+            )
+
+        results = run_monthly_backtest(
+            panel,
+            lambda *_args: _impossible_legacy_callback(),
+            initial_account_value=config.costs.initial_account_value,
+            number_stocks=config.strategy.number_stocks,
+            commission_bps=config.costs.commission_bps,
+            slippage_bps=config.costs.slippage_bps,
+            impact_bps=config.costs.impact_bps,
+            permitted_sessions=permitted,
+            active_prices=pseudo,
+            maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+            repeat_return_atol=config.strategy.repeat_return_atol,
+            stateful_selection_function=choose_state,
+            lookback_sessions=config.strategy.lookback_sessions,
+        )
+        metrics = account_metrics(results, config.costs.initial_account_value)
+        per_seed[str(seed)] = {
+            "metrics": metrics,
+            "epoch": int(payload.get("epoch", 0)),
+            "statuses": [result.status for result in results],
+        }
+        if seed == config.training.seed:
+            primary_metrics = metrics
+            primary_payload = payload
+    assert primary_metrics is not None and primary_payload is not None
+    terminal_values = [
+        item["metrics"]["terminal_account_value"] for item in per_seed.values()
+    ]
+    output = {
+        "role": role,
+        "run_id": run_id,
+        "epoch": int(primary_payload.get("epoch", 0)),
+        "metrics": primary_metrics,
+        "statuses": per_seed[str(config.training.seed)]["statuses"],
+        "per_seed": per_seed,
+        "aggregate": {
+            "median_terminal_account_value": float(np.median(terminal_values)),
+            "iqm_terminal_account_value": float(
+                np.mean(
+                    sorted(terminal_values)[
+                        len(terminal_values) // 4 :
+                        max(len(terminal_values) - len(terminal_values) // 4, len(terminal_values) // 4 + 1)
+                    ]
+                )
+            ),
+        },
+    }
+    atomic_write_json(run_dir / "metrics" / f"{role}.json", output)
+    manifest.metrics[role] = output
+    from .artifacts import save_manifest
+
+    save_manifest(run_dir, manifest)
+    return output
+
+
+def _impossible_legacy_callback() -> Selection:
+    raise RuntimeError("stateful selection callback was not used")
+
+
+def recommend(
+    artifact_root: str | Path,
+    run_id: str,
+    as_of: date,
+    portfolio: PortfolioState,
+    prior_turnover: float = 0.0,
+) -> dict[str, Any]:
+    run_dir = Path(artifact_root).resolve() / run_id
+    manifest = load_manifest(run_dir)
+    config = config_from_dict(manifest.resolved_config)
+    panel = _panel_from_config(config)
+    if as_of not in panel.dates:
+        raise MarketDataError("as-of date must exactly equal an HDF5 trading session")
+    information_date = manifest.split.get("training_last_information_date")
+    if information_date is None:
+        information_date = manifest.split.get("training_last_decision")
+    if information_date is None:
+        raise MarketDataError("run manifest has no training information date")
+    trained_through = date.fromisoformat(information_date)
+    if trained_through >= as_of:
+        raise MarketDataError("model must have been trained strictly before as-of")
+    trainer, _ = load_trainer_checkpoint(run_dir, manifest)
+    decision_index = panel.dates.index(as_of)
+    portfolio = replace(
+        portfolio,
+        account_value=mark_to_market(
+            portfolio,
+            {
+                symbol: float(panel.adjusted_close[decision_index, column])
+                for column, symbol in enumerate(panel.symbols)
+            },
+        ),
+    )
+    if decision_index + 1 >= len(panel.dates):
+        raise MarketDataError("as-of date has no executable next-session fill")
+    from .features import eligibility_at_decision
+
+    eligible = eligibility_at_decision(
+        panel,
+        decision_index,
+        config.strategy.lookback_sessions,
+        maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+        repeat_return_atol=config.strategy.repeat_return_atol,
+    )
+    selection = _predict_selection(
+        trainer,
+        panel,
+        config,
+        as_of,
+        panel.dates[decision_index + 1],
+        eligible,
+        portfolio_state=portfolio,
+        prior_turnover=prior_turnover,
+    )
+    return {
+        "run_id": run_id,
+        "as_of": as_of.isoformat(),
+        "fill_date": panel.dates[decision_index + 1].isoformat(),
+        "status": selection.status,
+        "symbols": list(selection.ordered_symbols),
+        "probabilities": list(selection.probabilities),
+        "number_stocks": selection.number_stocks,
+        "cash_slots": selection.cash_slots,
+        "cash_weight": selection.cash_weight,
+        "model_trained_through": trained_through.isoformat(),
+        "input_cash": portfolio.cash,
+        "input_shares": dict(portfolio.shares),
+        "prior_turnover": prior_turnover,
+        "advisory": "Experimental research output, not investment advice.",
+    }
+
+
+def report_run(
+    artifact_root: str | Path,
+    run_id: str,
+) -> dict[str, Any]:
+    run_dir = Path(artifact_root).resolve() / run_id
+    manifest = load_manifest(run_dir)
+    report = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "software_status": manifest.software_status,
+        "economic_assessment": manifest.economic_assessment,
+        "limitation": manifest.limitation,
+        "universe_label": manifest.universe_label,
+        "split": manifest.split,
+        "metrics": manifest.metrics,
+        "checkpoints": manifest.checkpoints,
+    }
+    atomic_write_json(run_dir / "report.json", report)
+    return report
+
+
+BASELINES = (
+    "lexicographic_top_k",
+    "random_top_k",
+    "momentum_12_1",
+    "logistic_top_k",
+    "eligible_universe",
+    "no_trade",
+)
+
+
+def run_baseline(
+    config: ExperimentConfig, baseline: str
+) -> dict[str, Any]:
+    if baseline not in BASELINES:
+        raise ValueError(f"unknown baseline {baseline!r}; choose from {', '.join(BASELINES)}")
+    panel = _panel_from_config(config)
+    validation_year, locked_years, _ = resolve_year_split(panel, config)
+    train_mask, validation_mask, _holdout_mask = _split_masks(
+        panel,
+        validation_year=validation_year,
+        locked_years=locked_years,
+        horizon=config.strategy.horizon_sessions,
+        split_mode=config.training.split_mode,
+    )
+    withheld = choose_withheld_symbols(
+        panel,
+        config.training.withheld_stock_fraction,
+        config.training.seed,
+    )
+    logistic: dict[str, Any] | None = None
+    if baseline == "logistic_top_k":
+        # Fit on complete, deterministic flattened feature vectors. The feature
+        # normalizer is deliberately absent: StandardScaler belongs to the model.
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+
+        pairs = monthly_decision_indexes(panel, train_mask)
+        x_rows: list[np.ndarray] = []
+        y_rows: list[float] = []
+        label_by_date = {
+            item.decision_date: item
+            for item in __import__(
+                "pytaaadl_rl.features", fromlist=["threshold_labels"]
+            ).threshold_labels(
+                panel,
+                config.strategy.horizon_sessions,
+                config.strategy.threshold_percent / 100.0,
+                permitted_sessions=train_mask,
+                maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+                repeat_return_atol=config.strategy.repeat_return_atol,
+                symbols=tuple(set(panel.universe_symbols) - set(withheld)),
+            )
+        }
+        for decision_index, _ in pairs:
+            decision = build_monthly_decision(
+                panel,
+                decision_index,
+                config.strategy.lookback_sessions,
+                permitted_sessions=train_mask,
+                withheld_symbols=withheld,
+                maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+                repeat_return_atol=config.strategy.repeat_return_atol,
+            )
+            label = label_by_date.get(decision.decision_date)
+            if label is None:
+                continue
+            for row, symbol in enumerate(decision.eligible_symbols):
+                target = label.labels.get(symbol)
+                if target is not None:
+                    x_rows.append(decision.feature_tensor[row].reshape(-1))
+                    y_rows.append(target)
+        if len(set(y_rows)) < 2:
+            # A deterministic all-zero result remains a valid all-cash baseline.
+            logistic = {"constant": float(y_rows[0]) if y_rows else 0.0}
+        else:
+            scaler = StandardScaler()
+            x = scaler.fit_transform(np.asarray(x_rows))
+            model = LogisticRegression(random_state=config.training.seed, max_iter=500)
+            model.fit(x, y_rows)
+            logistic = {"scaler": scaler, "model": model}
+
+    def choose(decision_date: date, fill_date: date, eligible: tuple[str, ...]) -> Selection:
+        if baseline == "lexicographic_top_k":
+            return lexicographic_top_k(
+                eligible,
+                config.strategy.number_stocks,
+                decision_date=decision_date,
+                fill_date=fill_date,
+            )
+        if baseline == "random_top_k":
+            return random_top_k(
+                eligible,
+                config.strategy.number_stocks,
+                config.training.seed + decision_date.toordinal(),
+                decision_date=decision_date,
+                fill_date=fill_date,
+            )
+        if baseline == "momentum_12_1":
+            return momentum_12_1(
+                panel,
+                panel.dates.index(decision_date),
+                config.strategy.number_stocks,
+                eligible,
+            )
+        if baseline == "eligible_universe":
+            return eligible_universe_equal_weight(
+                eligible, decision_date=decision_date, fill_date=fill_date
+            )
+        if baseline == "no_trade":
+            return no_trade(
+                eligible,
+                config.strategy.number_stocks,
+                decision_date=decision_date,
+                fill_date=fill_date,
+            )
+        assert logistic is not None
+        if "constant" in logistic:
+            values = {symbol: float(logistic["constant"]) for symbol in eligible}
+        else:
+            decision_index = panel.dates.index(decision_date)
+            monthly = build_monthly_decision(
+                panel,
+                decision_index,
+                config.strategy.lookback_sessions,
+                permitted_sessions=np.ones(len(panel.dates), dtype=bool),
+                maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+                repeat_return_atol=config.strategy.repeat_return_atol,
+            )
+            indexes = [monthly.eligible_symbols.index(s) for s in eligible]
+            matrix = monthly.feature_tensor[indexes].reshape(len(indexes), -1)
+            estimates = logistic["model"].predict_proba(
+                logistic["scaler"].transform(matrix)
+            )[:, 1]
+            values = dict(zip(eligible, estimates.tolist(), strict=True))
+        return select_probabilities(
+            ProbabilityPrediction(values, model_version="logistic_top_k"),
+            eligible,
+            minimum_selection_probability=config.strategy.minimum_selection_probability,
+            number_stocks=config.strategy.number_stocks,
+            decision_date=decision_date,
+            fill_date=fill_date,
+        )
+
+    validation_pseudo = PseudoPricePanel.from_market_panel(
+        panel, validation_mask
+    ).prices
+    results = run_monthly_backtest(
+        panel,
+        choose,
+        initial_account_value=config.costs.initial_account_value,
+        number_stocks=config.strategy.number_stocks,
+        commission_bps=config.costs.commission_bps,
+        slippage_bps=config.costs.slippage_bps,
+        impact_bps=config.costs.impact_bps,
+        permitted_sessions=validation_mask,
+        active_prices=validation_pseudo,
+        maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+        repeat_return_atol=config.strategy.repeat_return_atol,
+        lookback_sessions=config.strategy.lookback_sessions,
+    )
+    return {
+        "baseline": baseline,
+        "role": "validation",
+        "validation_year": validation_year,
+        "training_decisions": int(train_mask.sum()),
+        "metrics": account_metrics(results, config.costs.initial_account_value),
+    }

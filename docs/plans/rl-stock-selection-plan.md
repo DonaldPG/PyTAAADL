@@ -289,7 +289,10 @@ For each symbol and decision date, eligibility requires:
 2. the symbol has a finite, positive adjusted close at the decision date;
 3. the symbol has at least `(lookback_sessions - 1) + 252` prior valid sessions, with no unfilled boundary, because the fixed feature set has a 252-session window;
 4. all configured model features are finite; and
-5. the symbol was not removed by the current run's training-withholding rule.
+5. no more than five trading sessions in the decision's calendar month exhibit a repeated-price daily return within `np.isclose(return, 0.0, atol=1e-12, rtol=0)`;
+6. the symbol was not removed by the current run's training-withholding rule.
+
+The local HDF5 can repeat an unchanged adjusted price for a stock outside the index, no longer traded, or missing data. A month with more than five repeated-price sessions is treated as unavailable, not a genuine zero-performance signal. Action eligibility is causal and uses only information available by the decision date. For historical training/evaluation, the completed month exclusion is then applied to labels and executable account state: repeat-excluded symbols are removed from the month's portfolio/reward, existing holdings are liquidated at an executable fill, and no false zero-return holding carries into the next decision. Any sampled training action containing a symbol that is retrospectively invalid does not contribute a policy-gradient update for that step. If no valid liquidation price exists, execution is `EXECUTION_DATA_UNAVAILABLE`; no false holding is counted.
 
 Do not carry forward or backward an invalid quote in the RL pipeline. Interior missing observations cause the symbol to be ineligible for affected windows. A missing target endpoint excludes that sample. Zero, negative, or implausible infinite values are audit errors.
 
@@ -378,12 +381,14 @@ pytaaadl-rl audit --config rl-experiment.toml
 pytaaadl-rl backtest-baseline --config rl-experiment.toml --baseline lexicographic_top_k|random_top_k|momentum_12_1|logistic_top_k|eligible_universe|no_trade
 pytaaadl-rl train --config rl-experiment.toml [--artifact-root <path>] [--resume <run-id>]
 pytaaadl-rl evaluate --artifact-root <path> --run <run-id>
-pytaaadl-rl recommend --artifact-root <path> --run <run-id> --as-of YYYY-MM-DD
+pytaaadl-rl recommend --artifact-root <path> --run <run-id> --as-of YYYY-MM-DD --portfolio <portfolio.json>
 pytaaadl-rl sample-configs --base rl-experiment.toml --count N --output <directory>
 pytaaadl-rl report --artifact-root <path> --run <run-id>
 ```
 
 `evaluate` defaults to the run's saved development validation and requires `--include-holdout` plus `holdout_approved=true` to access the locked holdout. `recommend --as-of` must exactly equal an HDF5 trading-session date and the current model must have been trained before that date. Commands emit JSON of `{status, command, run_id|null, data, error|null}` to stdout and a concise human summary to stderr. Exit codes are: `0` success, `2` invalid input/config, `3` missing or invalid data, `4` model/training failure, and `5` invalid/unexecutable portfolio accounting. Fewer than `K` candidates and `ALL_CASH` are successful outcomes. A failed run directory retains a manifest with `software_status=failed` and an error string.
+
+Recommendation output depends on live account state, so the model is not called with a synthetic cash-only context. `portfolio.json` has the schema `{"cash": <number>, "shares": {"SYMBOL": <nonnegative integer>}, "prior_turnover": <nonnegative number>}`; unknown symbols and fractional/negative shares are errors. The command computes the as-of account value using adjusted closes and supplies cash fraction, eligible fraction, and prior turnover consistently with evaluation/training.
 
 ## Typed module contracts
 

@@ -1,0 +1,42 @@
+[data]
+hdf5_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
+symbols_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
+hdf5_key = "SP500_Symbols"
+
+[strategy]
+lookback_sessions = 252
+horizon_sessions = 21
+threshold_percent = 2.0
+minimum_selection_probability = 0.5
+number_stocks = 7
+weighting = "equal"
+maximum_repeated_sessions_per_month = 5
+repeat_return_atol = 1e-12
+
+[costs]
+initial_account_value = 100000.0
+commission_bps = 10.0
+slippage_bps = 5.0
+impact_bps = 0.0
+fractional_shares = false
+
+[training]
+seed = 0
+seeds = [0, 1, 2, 3, 4]
+device = "cpu"
+validation_year = 0
+withheld_stock_fraction = 0.20
+epochs = 100
+batch_size = 16
+learning_rate = 0.0003
+probability_loss_weight = 1.0
+l2_weight = 0.00001
+discount_factor = 0.99
+baseline_update_rate = 0.01
+gradient_clip_norm = 5.0
+deterministic = true
+split_mode = "leave-year-out"
+
+[artifacts]
+root = "../pyTAAA_runs/rl-mode"
+holdout_approved = false

@@ -1,0 +1,535 @@
+"""Deterministic custom REINFORCE training utilities."""
+
+from __future__ import annotations
+
+import random
+from dataclasses import asdict, dataclass, replace
+from datetime import date
+from hashlib import sha256
+import json
+from pathlib import Path
+from typing import Mapping, Sequence
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.optim import Adam
+
+from .features import FeatureNormalizer
+from .environment import PortfolioState, mark_to_market, rebalance, realized_reward
+from .policy import SampledAction, StockSelectionPolicy, sample_plackett_luce
+from .selection import Selection
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingConfig:
+    learning_rate: float = 3e-4
+    probability_loss_weight: float = 1.0
+    l2_weight: float = 1e-5
+    gradient_clip_norm: float = 5.0
+    batch_size: int = 16
+    discount_factor: float = 0.99
+    baseline_rate: float = 0.01
+    minimum_selection_probability: float = 0.5
+    number_stocks: int = 7
+    seed: int = 0
+    deterministic: bool = True
+    device: str = "cpu"
+    initial_account_value: float = 100000.0
+    commission_bps: float = 10.0
+    slippage_bps: float = 5.0
+    impact_bps: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.learning_rate <= 0:
+            raise ValueError("learning_rate must be positive")
+        if self.probability_loss_weight < 0 or self.l2_weight < 0:
+            raise ValueError("loss weights must be nonnegative")
+        if self.gradient_clip_norm <= 0:
+            raise ValueError("gradient_clip_norm must be positive")
+        if self.batch_size < 1 or self.number_stocks < 1:
+            raise ValueError("batch and stock counts must be positive")
+        if not 0 <= self.discount_factor <= 1:
+            raise ValueError("discount_factor must be in [0, 1]")
+        if not 0 <= self.baseline_rate <= 1:
+            raise ValueError("baseline_rate must be in [0, 1]")
+        if self.initial_account_value <= 0:
+            raise ValueError("initial_account_value must be positive")
+        if min(self.commission_bps, self.slippage_bps, self.impact_bps) < 0:
+            raise ValueError("cost basis points must be nonnegative")
+
+
+@dataclass(frozen=True, slots=True)
+class TrainingDecision:
+    stock_features: Tensor
+    global_context: Tensor
+    labels: Tensor
+    label_mask: Tensor
+    reward: float
+    symbols: tuple[str, ...] = ()
+    eligible_fraction: float = 1.0
+    fill_date: date | None = None
+    next_fill_date: date | None = None
+    fill_prices: Mapping[str, float] | None = None
+    next_fill_prices: Mapping[str, float] | None = None
+    segment: int = 0
+    reward_excluded_symbols: tuple[str, ...] = ()
+
+    @property
+    def target_labels(self) -> Tensor:
+        return self.labels
+
+    @property
+    def has_execution_data(self) -> bool:
+        return (
+            bool(self.symbols)
+            and self.fill_date is not None
+            and self.next_fill_date is not None
+            and self.fill_prices is not None
+            and self.next_fill_prices is not None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LossBreakdown:
+    loss: Tensor
+    policy_gradient: Tensor
+    probability_bce: Tensor
+    l2: Tensor
+    grad_norm: float
+    baseline: float
+    actions: tuple[SampledAction, ...]
+    advantages: Tensor
+
+    @property
+    def total_loss(self) -> Tensor:
+        return self.loss
+
+
+def setup_training(seed: int, *, deterministic: bool = True, device: str = "cpu") -> torch.device:
+    """Seed Python, NumPy, and PyTorch and select a deterministic device."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(deterministic)
+    selected = torch.device(device)
+    if selected.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA was requested but is unavailable")
+        torch.cuda.manual_seed_all(seed)
+    return selected
+
+
+def return_to_go(rewards: Tensor | Sequence[float], discount: float = 0.99) -> Tensor:
+    values = torch.as_tensor(rewards, dtype=torch.float32).reshape(-1)
+    if not 0 <= discount <= 1:
+        raise ValueError("discount must be in [0, 1]")
+    result = torch.empty_like(values)
+    running = values.new_zeros(())
+    for index in range(values.numel() - 1, -1, -1):
+        running = values[index] + discount * running
+        result[index] = running
+    return result
+
+
+def masked_bce(
+    probabilities: Tensor, labels: Tensor, mask: Tensor | None = None
+) -> Tensor:
+    if probabilities.shape != labels.shape:
+        raise ValueError("probabilities and labels must have equal shapes")
+    if mask is None:
+        valid = torch.ones_like(probabilities, dtype=torch.bool)
+    else:
+        valid = torch.as_tensor(mask, dtype=torch.bool, device=probabilities.device)
+        if valid.shape != probabilities.shape:
+            raise ValueError("label mask must match probability shape")
+    if not torch.any(valid):
+        return probabilities.sum() * 0.0
+    return nn.functional.binary_cross_entropy(
+        probabilities[valid], labels.to(probabilities)[valid], reduction="mean"
+    )
+
+
+def l2_parameter_penalty(model: nn.Module) -> Tensor:
+    weights = [parameter for name, parameter in model.named_parameters() if "bias" not in name]
+    if not weights:
+        return torch.zeros((), device=next(model.parameters()).device)
+    return sum((parameter.square().sum() for parameter in weights), start=torch.tensor(0.0, device=weights[0].device))
+
+
+class ReinforceTrainer:
+    """One policy, optimizer, and EMA baseline for training episodes."""
+
+    def __init__(
+        self,
+        model: StockSelectionPolicy,
+        config: TrainingConfig,
+        *,
+        normalizer: FeatureNormalizer | None = None,
+        initialize_parameters: bool = True,
+    ) -> None:
+        self.device = setup_training(
+            config.seed, deterministic=config.deterministic, device=config.device
+        )
+        if initialize_parameters:
+            for module in model.modules():
+                reset = getattr(module, "reset_parameters", None)
+                if callable(reset):
+                    reset()
+        self.model = model.to(self.device)
+        self.config = config
+        self.normalizer = normalizer
+        self.optimizer = Adam(self.model.parameters(), lr=config.learning_rate)
+        self.baseline = 0.0
+        self.generator = torch.Generator(device=self.device).manual_seed(config.seed)
+
+    def train_episodes(
+        self, episodes: Sequence[Sequence[TrainingDecision]]
+    ) -> LossBreakdown:
+        if not episodes:
+            raise ValueError("at least one episode is required")
+        complete = tuple(tuple(episode) for episode in episodes if episode)
+        if not complete:
+            raise ValueError("episodes contain no decisions")
+        chunks: list[tuple[tuple[TrainingDecision, ...], ...]] = []
+        current: list[tuple[TrainingDecision, ...]] = []
+        count = 0
+        for episode in complete:
+            # Episodes are indivisible: a gap boundary can never be split to
+            # satisfy a batch target, though a naturally large episode is
+            # processed as one larger-than-target update.
+            if current and count + len(episode) > self.config.batch_size:
+                chunks.append(tuple(current))
+                current = []
+                count = 0
+            current.append(episode)
+            count += len(episode)
+        if current:
+            chunks.append(tuple(current))
+        results = [self._train_batch(batch) for batch in chunks]
+        return self._combine_losses(results)
+
+    def _train_batch(
+        self, episodes: Sequence[Sequence[TrainingDecision]]
+    ) -> LossBreakdown:
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        bce_sums: list[Tensor] = []
+        valid_label_counts = 0
+        log_terms: list[Tensor] = []
+        returns: list[Tensor] = []
+        actions: list[SampledAction] = []
+        action_flags: list[bool] = []
+        for episode in episodes:
+            if not episode:
+                continue
+            state = PortfolioState(
+                self.config.initial_account_value,
+                {},
+                self.config.initial_account_value,
+            )
+            prior_turnover = 0.0
+            realized: list[float] = []
+            episode_actions: list[SampledAction] = []
+            for decision in episode:
+                features = decision.stock_features.to(self.device)
+                if self.normalizer is not None:
+                    features = self.normalizer.transform(features)
+                if decision.has_execution_data:
+                    fill_prices = dict(decision.fill_prices or {})
+                    pre_trade = mark_to_market(state, fill_prices)
+                    state = replace(state, account_value=pre_trade)
+                    context = torch.tensor(
+                        [
+                            state.cash / pre_trade,
+                            decision.eligible_fraction,
+                            prior_turnover,
+                        ],
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                else:
+                    context = decision.global_context.to(self.device)
+                probabilities = self.model(features, context)
+                if probabilities.numel() != decision.labels.numel():
+                    raise ValueError("label count must match the scored symbol count")
+                if not torch.isfinite(probabilities).all():
+                    raise RuntimeError("policy produced a non-finite probability")
+                valid = decision.label_mask.to(
+                    self.device, dtype=torch.bool
+                )
+                if valid.shape != probabilities.shape:
+                    raise ValueError("label mask must match the scored symbol count")
+                labels = decision.labels.to(self.device, dtype=probabilities.dtype)
+                bce_sums.append(
+                    nn.functional.binary_cross_entropy(
+                        probabilities[valid], labels[valid], reduction="sum"
+                    )
+                )
+                valid_label_counts += int(valid.sum().item())
+                action = sample_plackett_luce(
+                    probabilities,
+                    number_stocks=self.config.number_stocks,
+                    minimum_selection_probability=self.config.minimum_selection_probability,
+                    generator=self.generator,
+                )
+                if decision.has_execution_data:
+                    selected_indexes = action.ordered_indexes
+                    selected = tuple(decision.symbols[index] for index in selected_indexes)
+                    reward_excluded = bool(
+                        set(selected) & set(decision.reward_excluded_symbols)
+                    )
+                    executable_indexes = tuple(
+                        index
+                        for index in selected_indexes
+                        if decision.symbols[index]
+                        not in set(decision.reward_excluded_symbols)
+                    )
+                    executable = tuple(
+                        decision.symbols[index] for index in executable_indexes
+                    )
+                    selected_probabilities = tuple(
+                        float(probabilities[index].detach().cpu())
+                        for index in executable_indexes
+                    )
+                    count = len(executable)
+                    selection = Selection(
+                        ordered_symbols=executable,
+                        selected_count=count,
+                        probabilities=selected_probabilities,
+                        conceptual_slot_weights=(
+                            (1.0 / self.config.number_stocks,) * count
+                        ),
+                        cash_slots=self.config.number_stocks - count,
+                        cash_weight=(
+                            (self.config.number_stocks - count)
+                            / self.config.number_stocks
+                        ),
+                        desired_integer_shares=None,
+                        decision_date=decision.fill_date,
+                        fill_date=decision.fill_date,
+                        status="ALL_CASH" if count == 0 else "SELECTED",
+                        number_stocks=self.config.number_stocks,
+                    )
+                    result = rebalance(
+                        state,
+                        selection,
+                        fill_prices,
+                        commission_bps=self.config.commission_bps,
+                        slippage_bps=self.config.slippage_bps,
+                        impact_bps=self.config.impact_bps,
+                    )
+                    next_pre_trade = mark_to_market(
+                        result.state, dict(decision.next_fill_prices or {})
+                    )
+                    reward = realized_reward(
+                        result.account_value_after, next_pre_trade
+                    )
+                    state = replace(
+                        result.state,
+                        account_value=next_pre_trade,
+                    )
+                    prior_turnover = result.turnover
+                else:
+                    reward = decision.reward
+                    reward_excluded = False
+                realized.append(reward)
+                episode_actions.append(action)
+                actions.append(action)
+                log_terms.append(action.log_probability)
+                if decision.has_execution_data and reward_excluded:
+                    action_flags.append(False)
+                else:
+                    action_flags.append(not action.all_cash)
+            returns.append(
+                return_to_go(realized, self.config.discount_factor).to(self.device)
+            )
+        if not log_terms:
+            raise ValueError("episodes contain no decisions")
+
+        raw_returns = torch.cat(returns)
+        centered_returns = raw_returns - raw_returns.mean()
+        flat_log_terms = torch.stack(log_terms)
+        active = torch.tensor(action_flags, device=self.device)
+        advantages = centered_returns - self.baseline
+        if torch.any(active):
+            policy_gradient = -(advantages[active] * flat_log_terms[active]).mean()
+        else:
+            policy_gradient = flat_log_terms.sum() * 0.0
+        if valid_label_counts:
+            probability_bce = torch.stack(bce_sums).sum() / valid_label_counts
+        else:
+            probability_bce = flat_log_terms.sum() * 0.0
+        l2 = l2_parameter_penalty(self.model)
+        loss = (
+            policy_gradient
+            + self.config.probability_loss_weight * probability_bce
+            + self.config.l2_weight * l2
+        )
+        loss.backward()
+        parameters = [p for p in self.model.parameters() if p.grad is not None]
+        if parameters:
+            if any(not torch.isfinite(parameter.grad).all() for parameter in parameters):
+                raise RuntimeError("training produced a non-finite gradient")
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(
+                    parameters, self.config.gradient_clip_norm
+                ).item()
+            )
+        else:
+            grad_norm = 0.0
+        self.optimizer.step()
+        self.baseline += self.config.baseline_rate * (
+            float(raw_returns.mean().item()) - self.baseline
+        )
+        return LossBreakdown(
+            loss=loss.detach(),
+            policy_gradient=policy_gradient.detach(),
+            probability_bce=probability_bce.detach(),
+            l2=l2.detach(),
+            grad_norm=grad_norm,
+            baseline=self.baseline,
+            actions=tuple(actions),
+            advantages=advantages.detach(),
+        )
+
+    def _combine_losses(self, values: Sequence[LossBreakdown]) -> LossBreakdown:
+        if len(values) == 1:
+            return values[0]
+        weight = 1.0 / len(values)
+        return LossBreakdown(
+            loss=values[-1].loss,
+            policy_gradient=sum((item.policy_gradient for item in values), torch.tensor(0.0)) * weight,
+            probability_bce=sum((item.probability_bce for item in values), torch.tensor(0.0)) * weight,
+            l2=values[-1].l2,
+            grad_norm=float(np.mean([item.grad_norm for item in values])),
+            baseline=self.baseline,
+            actions=tuple(action for item in values for action in item.actions),
+            advantages=torch.cat([item.advantages for item in values]),
+        )
+
+    def checkpoint(self) -> dict[str, object]:
+        """Return a complete, serializable CPU checkpoint payload."""
+        def cpu_value(value: object) -> object:
+            if isinstance(value, Tensor):
+                return value.detach().cpu()
+            if isinstance(value, dict):
+                return {key: cpu_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [cpu_value(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(cpu_value(item) for item in value)
+            return value
+
+        return {
+            "format_version": 1,
+            "config": asdict(self.config),
+            "model_state_dict": {
+                key: value.detach().cpu() for key, value in self.model.state_dict().items()
+            },
+            "optimizer_state_dict": cpu_value(self.optimizer.state_dict()),
+            "baseline": self.baseline,
+            "generator_state": self.generator.get_state().cpu(),
+            "normalizer": self.normalizer.state_dict() if self.normalizer else None,
+        }
+
+    def save_checkpoint(self, path: str | Path) -> None:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.checkpoint(), destination)
+
+    def load_checkpoint(self, payload: dict[str, object]) -> None:
+        """Restore a compatible checkpoint; corruption remains a hard error."""
+        config = payload.get("config")
+        if not isinstance(config, dict) or config != asdict(self.config):
+            raise ValueError("checkpoint training configuration is incompatible")
+        model_state = payload.get("model_state_dict")
+        optimizer_state = payload.get("optimizer_state_dict")
+        if not isinstance(model_state, dict) or not isinstance(optimizer_state, dict):
+            raise ValueError("checkpoint model or optimizer state is missing")
+        self.model.load_state_dict(model_state, strict=True)
+        self.optimizer.load_state_dict(optimizer_state)
+        self.baseline = float(payload.get("baseline", 0.0))
+        normalizer = payload.get("normalizer")
+        if normalizer is None:
+            self.normalizer = None
+        else:
+            if not isinstance(normalizer, dict):
+                raise ValueError("checkpoint normalizer is invalid")
+            self.normalizer = FeatureNormalizer.from_state_dict(normalizer)
+        generator_state = payload.get("generator_state")
+        if not isinstance(generator_state, Tensor):
+            raise ValueError("checkpoint RNG state is missing")
+        self.generator.set_state(generator_state)
+
+    def checkpoint_hash(self) -> str:
+        """Hash checkpoint values independently of PyTorch archive metadata."""
+        def canonical(value: object) -> object:
+            if isinstance(value, Tensor):
+                return {
+                    "dtype": str(value.dtype),
+                    "shape": list(value.shape),
+                    "values": value.detach().cpu().tolist(),
+                }
+            if isinstance(value, dict):
+                return {
+                    str(key): canonical(item)
+                    for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+                }
+            if isinstance(value, (list, tuple)):
+                return [canonical(item) for item in value]
+            return value
+
+        encoded = json.dumps(
+            canonical(self.checkpoint()),
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+
+def training_smoke_test(
+    *,
+    stock_features: Tensor,
+    labels: Tensor,
+    global_context: Tensor | None = None,
+    epochs: int = 5,
+    config: TrainingConfig | None = None,
+) -> LossBreakdown:
+    """Train on a tiny in-memory fixture and return the final loss components."""
+    chosen_config = config or TrainingConfig(
+        batch_size=1,
+        number_stocks=2,
+        seed=0,
+        device="cpu",
+    )
+    if stock_features.ndim != 3 or stock_features.shape[-1] != 9:
+        raise ValueError("stock_features must have shape (symbols, sessions, 9)")
+    if labels.shape != (stock_features.shape[0],):
+        raise ValueError("labels must contain one value per symbol")
+    normalizer = FeatureNormalizer.fit([stock_features])
+    model = StockSelectionPolicy()
+    trainer = ReinforceTrainer(model, chosen_config, normalizer=normalizer)
+    decision = TrainingDecision(
+        stock_features=stock_features,
+        global_context=(
+            torch.zeros(3) if global_context is None else global_context
+        ),
+        labels=labels,
+        label_mask=torch.ones_like(labels, dtype=torch.bool),
+        reward=1.0,
+    )
+    result: LossBreakdown | None = None
+    for _ in range(max(1, epochs)):
+        result = trainer.train_episodes(((decision,),))
+    assert result is not None
+    return result
+
+
+def create_checkpoint_payload(trainer: ReinforceTrainer) -> dict[str, object]:
+    return trainer.checkpoint()
+
+
+run_training_smoke = training_smoke_test
+
