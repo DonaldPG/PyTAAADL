@@ -315,6 +315,7 @@ def run_monthly_backtest(
     repeat_return_atol: float = 1e-12,
     stateful_selection_function: StatefulSelectionFunction | None = None,
     lookback_sessions: int = 252,
+    eligibility_function: Callable[[int], Sequence[str]] | None = None,
 ) -> tuple[StepResult, ...]:
     """Run one deterministic monthly episode per contiguous permitted segment.
 
@@ -347,19 +348,10 @@ def run_monthly_backtest(
             state = PortfolioState(initial_account_value, {}, initial_account_value)
             previous_segment = segment
         positions = {symbol: index for index, symbol in enumerate(panel.symbols)}
-        known_exclusions = panel.repeated_price_month_exclusions(
-            maximum_repeated_sessions=maximum_repeated_sessions_per_month,
-            atol=repeat_return_atol,
-            through_date=panel.dates[decision_index],
-        )
-        decision_date = panel.dates[decision_index]
-        prior_month = (
-            (decision_date.year - 1, 12)
-            if decision_date.month == 1
-            else (decision_date.year, decision_date.month - 1)
-        )
         eligible = tuple(
-            eligibility_at_decision(
+            eligibility_function(decision_index)
+            if eligibility_function is not None
+            else eligibility_at_decision(
                 panel,
                 decision_index,
                 lookback_sessions=lookback_sessions,
@@ -405,22 +397,19 @@ def run_monthly_backtest(
         next_result = decisions[pair_index + 1] if pair_index + 1 < len(decisions) else None
         if next_result is not None and segment_by_index[next_result[1]] == segment:
             next_decision_index, next_fill_index = next_result
+            exclusions = panel.repeated_price_month_exclusions(
+                maximum_repeated_sessions=maximum_repeated_sessions_per_month,
+                atol=repeat_return_atol,
+                through_date=panel.dates[next_decision_index],
+            )
+            months = {
+                (value.year, value.month)
+                for value in panel.dates[fill_index : next_fill_index]
+            }
             completed_invalid = {
                 symbol
                 for symbol in result.state.shares
-                if any(
-                    (
-                        value.year,
-                        value.month,
-                        symbol,
-                    )
-                    in panel.repeated_price_month_exclusions(
-                        maximum_repeated_sessions=maximum_repeated_sessions_per_month,
-                        atol=repeat_return_atol,
-                        through_date=panel.dates[next_decision_index],
-                    )
-                    for value in panel.dates[fill_index : next_fill_index]
-                )
+                if any((*month, symbol) in exclusions for month in months)
             }
             next_prices = {
                 symbol: price_matrix[next_fill_index, column]

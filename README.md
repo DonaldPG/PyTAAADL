@@ -221,6 +221,102 @@ Run the configured multi-seed experiment:
 uv run pytaaadl-rl train --config rl-experiment.toml
 ```
 
+Each configured seed is an independent policy initialization trained on the same
+split and then reported separately. Seeds share no weights or optimizer state;
+their results are samples of sensitivity to random initialization and stochastic
+action sampling, and the primary purpose of the aggregate is to show the
+cross-seed distribution rather than average different parameter vectors.
+
+Training defaults to `device = "auto"`: PyTorch uses an available Apple
+Metal (MPS) GPU, then CUDA, otherwise CPU. The resolved device is recorded
+in the run configuration. Set `training.device` to `"cpu"` to force CPU,
+or to `"mps"` or `"cuda"` to require that GPU. GPU results may differ from
+CPU results; deterministic fixture tests use CPU.
+
+Training action sampling uses an exploration threshold of zero so REINFORCE can
+update even when the initial probabilities are below the production threshold.
+Inference and development backtests continue to use the configured
+`strategy.minimum_selection_probability`.
+
+The last 20% of development training decisions form a chronological calibration
+slice. After every epoch, it records deterministic portfolio return, Sharpe,
+probability BCE, and selection coverage. The best calibration checkpoint is
+selected from the saved checkpoints for each seed and is used by evaluation
+and recommendation commands; the selected epoch can be earlier than the final
+epoch. A checkpoint is saved only when the development-year policy account
+value times the selected risk ratio reaches a strict new high for that seed.
+An undefined or non-finite product cannot establish a high. Thus the
+development validation year influences which checkpoints are eligible for
+selection; it is not an independent evaluation.
+
+After each epoch, training reports an inference-only backtest on the development
+validation year to stdout and writes an `epoch_backtest` record to the run's
+`events.jsonl`. Each record includes the seed, epoch, fill dates, terminal
+portfolio values, monthly net returns, and annualized Sharpe ratios for the
+policy and an equal-weight basket of the available index universe. Sharpe uses
+a zero risk-free rate and is `null` when the return standard deviation is zero
+or fewer than two monthly returns are available. The CLI also prints the final
+result as JSON on stdout.
+
+`training.risk_metric` selects `sortino` (default) or `sharpe` for checkpoint
+selection, adaptive-threshold decisions, and the stdout table. Both ratios are
+still retained in JSONL records.
+
+Epoch progress is also emitted as an aligned `training:` table on stdout.
+Account values in human-readable output are truncated to whole dollars with
+thousands separators, and Sharpe ratios use three decimal places. The JSONL
+record retains the full-precision numeric fields and adds the human-readable
+values in a `display` object. `beat_basket` is marked when the selected policy
+risk metric is strictly above the basket, and `new_high_risk` is marked when
+the seed reaches a new development-year maximum. `new_best_value_risk` marks
+the epochs whose full-precision policy value times selected risk ratio is a
+strict new high and whose weights are saved. If no finite product is achieved
+for a seed, training fails rather than producing a checkpoint for that seed.
+Resume restarts from the latest saved high, so epochs since that checkpoint
+are repeated. Checkpoints created before the development score was recorded
+cannot be resumed under this policy.
+
+The REINFORCE loss also receives a log-compressed episode-level advantage bonus based on
+terminal account growth multiplied by the selected annualized risk metric.
+The configured `risk_adjusted_objective_weight` scales this bonus; set it to
+zero for the original return-to-go-only policy-gradient behavior. The bonus is
+transformed with a signed logarithm to prevent a raw account-value times ratio
+term from dominating the optimizer. Calibration checkpoint ranking uses the
+untransformed `terminal_account_value * risk_ratio` product.
+
+For a proposed alternative that caps Sortino's optimization contribution at 3
+while retaining raw diagnostics, see
+[Bounded Sortino and Optional Excess-Cash Penalty](docs/plans/rl-bounded-sortino-objective.md).
+The proposal includes an additive growth/risk objective, cash-action limitations,
+validation criteria, and online references. It is not implemented; 3 is an
+experimental saturation setting, not a universal upper bound on Sortino.
+
+Adaptive training labels are optional. With
+`training.adaptive_threshold_enabled=true`, a new selected-risk-metric high
+that also beats the basket's selected risk metric raises the active threshold
+by the configured amount. The
+adaptive schedule starts at `adaptive_threshold_minimum` rather than
+`strategy.threshold_percent`. Every new policy risk-metric high resets the
+patience counter; after the configured number of epochs without a new high, the threshold
+is lowered by the configured amount whether or not those epochs beat the
+basket. Changes are clamped to the configured bounds, tracked independently per
+seed, emitted as `threshold_changed` JSONL events and `threshold:` stdout lines,
+and applied to subsequent training/calibration labels. The active value is also
+printed before each seed begins. Threshold changes only relabel the existing
+decision tensors; feature eligibility and temporal windows are not recomputed.
+
+Both backtests start with the configured initial cash, select after the first
+trading-day close, fill at the next adjusted close, and use the configured
+whole-share and transaction-cost rules. The basket includes symbols with a
+valid decision price, excluding those with more than the configured maximum
+number of repeated daily prices in the preceding month. The policy additionally
+requires its feature history. Unavailable fills are counted in the event.
+These comparisons use actual adjusted closes, not segment-normalized pseudo
+prices, and do not update model parameters. Repeatedly monitoring the
+development year can influence human decisions; it is not an independent final
+test. The locked holdout remains untouched, and the current symbol list is not
+verified point-in-time index membership.
+
 Training outputs remain under the configured external artifact root, defaulting to:
 
 ```text

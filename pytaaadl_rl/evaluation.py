@@ -34,7 +34,7 @@ from .experiments import (
     load_trainer_checkpoint,
     resolve_year_split,
 )
-from .features import build_monthly_decision, monthly_decision_indexes
+from .features import MonthlyDecision, build_monthly_decision, monthly_decision_indexes
 from .selection import (
     ProbabilityPrediction,
     Selection,
@@ -71,7 +71,7 @@ def account_metrics(
     std = float(monthly.std(ddof=1)) if monthly.size > 1 else 0.0
     downside = monthly[monthly < 0]
     downside_deviation = (
-        float(downside.std(ddof=1) * sqrt(12.0)) if downside.size > 1 else 0.0
+        float(np.sqrt(np.mean(np.square(downside)))) if downside.size else 0.0
     )
     average_holdings = float(
         np.mean([len(result.state.shares) for result in results])
@@ -85,7 +85,7 @@ def account_metrics(
         "maximum_drawdown": float(drawdown.min()) if drawdown.size else 0.0,
         "sharpe_ratio": float(mean / std * sqrt(12.0)) if std else 0.0,
         "sortino_ratio": (
-            float(mean * 12.0 / downside_deviation)
+            float(mean * sqrt(12.0) / downside_deviation)
             if downside_deviation
             else 0.0
         ),
@@ -122,12 +122,13 @@ def _predict_selection(
     withheld: Sequence[str] = (),
     portfolio_state: PortfolioState | None = None,
     prior_turnover: float = 0.0,
+    prepared_decision: MonthlyDecision | None = None,
 ) -> Selection:
     try:
         decision_index = panel.dates.index(decision_date)
     except ValueError as exc:
         raise MarketDataError("decision date is not an HDF5 session") from exc
-    decision = build_monthly_decision(
+    decision = prepared_decision or build_monthly_decision(
         panel,
         decision_index,
         config.strategy.lookback_sessions,
@@ -143,7 +144,7 @@ def _predict_selection(
         )
     else:
         eligible_symbols = decision.eligible_symbols
-    features = torch.from_numpy(decision.feature_tensor.astype(np.float32))
+    features = torch.from_numpy(decision.feature_tensor.astype(np.float32)).to(trainer.device)
     trainer.model.eval()
     with torch.no_grad():
         normalized = (
@@ -165,12 +166,12 @@ def _predict_selection(
                 ],
                 dtype=torch.float32,
             )
-        probabilities = trainer.model(normalized, context)
+        probabilities = trainer.model(normalized, context.to(trainer.device))
     prediction = ProbabilityPrediction(
         {
             symbol: float(probability)
             for symbol, probability in zip(
-                decision.eligible_symbols, probabilities.tolist(), strict=True
+                decision.eligible_symbols, probabilities.cpu().tolist(), strict=True
             )
         },
         model_version=trainer.model.__class__.__name__,
@@ -189,6 +190,134 @@ def _predict_selection(
         decision_date=decision_date,
         fill_date=fill_date,
     )
+
+
+def prepare_progress_backtests(
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    validation_mask: np.ndarray,
+    holdout_mask: np.ndarray,
+) -> tuple[dict[date, MonthlyDecision], dict[str, Any]]:
+    """Prepare a fixed, inference-only comparison for the development year."""
+    feature_permitted = np.logical_not(holdout_mask)
+    decisions: dict[date, MonthlyDecision] = {}
+    eligible_basket: dict[date, tuple[str, ...]] = {}
+    universe = set(panel.universe_symbols)
+    for decision_index, _ in monthly_decision_indexes(panel, validation_mask):
+        decision = build_monthly_decision(
+            panel,
+            decision_index,
+            config.strategy.lookback_sessions,
+            permitted_sessions=feature_permitted,
+            maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+            repeat_return_atol=config.strategy.repeat_return_atol,
+        )
+        decisions[decision.decision_date] = decision
+        current = decision.decision_date
+        prior_month = (current.year - 1, 12) if current.month == 1 else (
+            current.year, current.month - 1
+        )
+        exclusions = panel.repeated_price_month_exclusions(
+            maximum_repeated_sessions=config.strategy.maximum_repeated_sessions_per_month,
+            atol=config.strategy.repeat_return_atol,
+            through_date=current,
+        )
+        eligible_basket[current] = tuple(
+            symbol for column, symbol in enumerate(panel.symbols)
+            if symbol in universe
+            and (*prior_month, symbol) not in exclusions
+            and np.isfinite(panel.adjusted_close[decision_index, column])
+            and panel.adjusted_close[decision_index, column] > 0
+        )
+
+    def choose_basket(decision_date: date, fill_date: date, eligible: tuple[str, ...]) -> Selection:
+        return eligible_universe_equal_weight(
+            eligible, decision_date=decision_date, fill_date=fill_date
+        )
+
+    common = dict(
+        initial_account_value=config.costs.initial_account_value,
+        number_stocks=config.strategy.number_stocks,
+        commission_bps=config.costs.commission_bps,
+        slippage_bps=config.costs.slippage_bps,
+        impact_bps=config.costs.impact_bps,
+        permitted_sessions=validation_mask,
+        maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+        repeat_return_atol=config.strategy.repeat_return_atol,
+        lookback_sessions=config.strategy.lookback_sessions,
+    )
+    basket_results = run_monthly_backtest(
+        panel,
+        choose_basket,
+        eligibility_function=lambda index: eligible_basket[panel.dates[index]],
+        **common,
+    )
+    return decisions, _progress_metrics(basket_results, config.costs.initial_account_value)
+
+
+def _progress_metrics(results: Sequence[StepResult], initial_value: float) -> dict[str, Any]:
+    if len(results) < 2:
+        raise MarketDataError("progress backtest requires at least two monthly fills")
+    values = np.asarray([item.account_value_after for item in results], dtype=np.float64)
+    previous = np.concatenate(([initial_value], values[1:-1]))
+    monthly_returns = values[1:] / previous - 1.0
+    std = float(monthly_returns.std(ddof=1)) if len(monthly_returns) > 1 else 0.0
+    downside = monthly_returns[monthly_returns < 0]
+    downside_deviation = (
+        float(np.sqrt(np.mean(np.square(downside)))) if downside.size else 0.0
+    )
+    return {
+        "first_fill_date": results[0].selection.fill_date.isoformat(),
+        "last_fill_date": results[-1].selection.fill_date.isoformat(),
+        "terminal_account_value": float(values[-1]),
+        "sharpe_ratio": (
+            float(monthly_returns.mean() / std * sqrt(12.0)) if std else None
+        ),
+        "sortino_ratio": (
+            float(monthly_returns.mean() * sqrt(12.0) / downside_deviation)
+            if downside_deviation
+            else None
+        ),
+        "monthly_returns": monthly_returns.tolist(),
+        "execution_data_unavailable": sum(
+            item.status == "EXECUTION_DATA_UNAVAILABLE" for item in results
+        ),
+    }
+
+
+def progress_policy_backtest(
+    trainer: Any,
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    validation_mask: np.ndarray,
+    decisions: dict[date, MonthlyDecision],
+) -> dict[str, Any]:
+    def choose_state(
+        decision_date: date, fill_date: date, eligible: tuple[str, ...],
+        state: PortfolioState, turnover: float,
+    ) -> Selection:
+        return _predict_selection(
+            trainer, panel, config, decision_date, fill_date, eligible,
+            portfolio_state=state, prior_turnover=turnover,
+            prepared_decision=decisions[decision_date],
+        )
+
+    results = run_monthly_backtest(
+        panel,
+        lambda *_args: _impossible_legacy_callback(),
+        initial_account_value=config.costs.initial_account_value,
+        number_stocks=config.strategy.number_stocks,
+        commission_bps=config.costs.commission_bps,
+        slippage_bps=config.costs.slippage_bps,
+        impact_bps=config.costs.impact_bps,
+        permitted_sessions=validation_mask,
+        maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
+        repeat_return_atol=config.strategy.repeat_return_atol,
+        stateful_selection_function=choose_state,
+        lookback_sessions=config.strategy.lookback_sessions,
+        eligibility_function=lambda index: decisions[panel.dates[index]].eligible_symbols,
+    )
+    return _progress_metrics(results, config.costs.initial_account_value)
 
 
 def evaluate_run(

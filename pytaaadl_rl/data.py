@@ -131,27 +131,32 @@ class MarketPanel:
         cached = self._repeat_cache.get(cache_key)
         if cached is not None:
             return dict(cached)
+        end = len(self.dates)
+        if through_date is not None:
+            end = next(
+                (index for index, value in enumerate(self.dates) if value > through_date),
+                end,
+            )
+        previous = self.adjusted_close[: max(0, end - 1)]
+        current = self.adjusted_close[1:end]
+        valid = (
+            np.isfinite(previous) & np.isfinite(current)
+            & (previous > 0) & (current > 0)
+        )
+        returns = np.zeros_like(current)
+        np.divide(current, previous, out=returns, where=valid)
+        repeated = valid & np.isclose(returns - 1.0, 0.0, atol=atol, rtol=0.0)
         result: dict[tuple[int, int, str], int] = {}
-        for column, symbol in enumerate(self.symbols):
-            values = self.adjusted_close[:, column]
-            counts: dict[tuple[int, int], int] = {}
-            for index in range(1, len(values)):
-                if through_date is not None and self.dates[index] > through_date:
-                    break
-                previous, current = values[index - 1], values[index]
-                if (
-                    np.isfinite(previous)
-                    and np.isfinite(current)
-                    and previous > 0
-                    and current > 0
-                ):
-                    daily_return = current / previous - 1.0
-                    if np.isclose(daily_return, 0.0, atol=atol, rtol=0.0):
-                        month = (self.dates[index].year, self.dates[index].month)
-                        counts[month] = counts.get(month, 0) + 1
-            for (year, month), count in counts.items():
-                if count > maximum_repeated_sessions:
-                    result[(year, month, symbol)] = count
+        start = 1
+        while start < end:
+            month = (self.dates[start].year, self.dates[start].month)
+            stop = start + 1
+            while stop < end and (self.dates[stop].year, self.dates[stop].month) == month:
+                stop += 1
+            counts = repeated[start - 1 : stop - 1].sum(axis=0)
+            for column in np.flatnonzero(counts > maximum_repeated_sessions):
+                result[(*month, self.symbols[column])] = int(counts[column])
+            start = stop
         self._repeat_cache[cache_key] = dict(result)
         return dict(result)
 

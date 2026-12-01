@@ -30,6 +30,8 @@ class TrainingConfig:
     batch_size: int = 16
     discount_factor: float = 0.99
     baseline_rate: float = 0.01
+    risk_metric: str = "sortino"
+    risk_adjusted_objective_weight: float = 1.0
     minimum_selection_probability: float = 0.5
     number_stocks: int = 7
     seed: int = 0
@@ -56,6 +58,10 @@ class TrainingConfig:
             raise ValueError("baseline_rate must be in [0, 1]")
         if self.convolution_mode not in {"causal", "same"}:
             raise ValueError("convolution_mode must be 'causal' or 'same'")
+        if self.risk_metric not in {"sortino", "sharpe"}:
+            raise ValueError("risk_metric must be 'sortino' or 'sharpe'")
+        if self.risk_adjusted_objective_weight < 0:
+            raise ValueError("risk_adjusted_objective_weight cannot be negative")
         if self.initial_account_value <= 0:
             raise ValueError("initial_account_value must be positive")
         if min(self.commission_bps, self.slippage_bps, self.impact_bps) < 0:
@@ -109,16 +115,30 @@ class LossBreakdown:
         return self.loss
 
 
+def resolve_device(device: str) -> torch.device:
+    """Resolve automatic GPU selection and validate explicitly requested GPUs."""
+    if device == "auto":
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return torch.device("cpu")
+    selected = torch.device(device)
+    if selected.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable")
+    if selected.type == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("MPS was requested but is unavailable")
+    return selected
+
+
 def setup_training(seed: int, *, deterministic: bool = True, device: str = "cpu") -> torch.device:
-    """Seed Python, NumPy, and PyTorch and select a deterministic device."""
+    """Seed Python, NumPy, and PyTorch and select a device."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.use_deterministic_algorithms(deterministic)
-    selected = torch.device(device)
+    selected = resolve_device(device)
     if selected.type == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA was requested but is unavailable")
         torch.cuda.manual_seed_all(seed)
     return selected
 
@@ -221,6 +241,7 @@ class ReinforceTrainer:
         valid_label_counts = 0
         log_terms: list[Tensor] = []
         returns: list[Tensor] = []
+        episode_rewards: list[list[float]] = []
         actions: list[SampledAction] = []
         action_flags: list[bool] = []
         for episode in episodes:
@@ -273,7 +294,7 @@ class ReinforceTrainer:
                 action = sample_plackett_luce(
                     probabilities,
                     number_stocks=self.config.number_stocks,
-                    minimum_selection_probability=self.config.minimum_selection_probability,
+                    minimum_selection_probability=0.0,
                     generator=self.generator,
                 )
                 if decision.has_execution_data:
@@ -347,11 +368,48 @@ class ReinforceTrainer:
             returns.append(
                 return_to_go(realized, self.config.discount_factor).to(self.device)
             )
+            episode_rewards.append(realized)
         if not log_terms:
             raise ValueError("episodes contain no decisions")
 
         raw_returns = torch.cat(returns)
         centered_returns = raw_returns - raw_returns.mean()
+        objective_bonus: list[Tensor] = []
+        for episode, episode_return_to_go in zip(
+            episode_rewards, returns, strict=True
+        ):
+            monthly = np.expm1(np.asarray(episode, dtype=np.float64))
+            terminal_multiple = float(np.exp(np.sum(episode)))
+            mean = float(monthly.mean()) if monthly.size else 0.0
+            if self.config.risk_metric == "sortino":
+                downside = monthly[monthly < 0]
+                risk_denominator = (
+                    float(np.sqrt(np.mean(np.square(downside))))
+                    if downside.size
+                    else 0.0
+                )
+            else:
+                risk_denominator = (
+                    float(monthly.std(ddof=1)) if monthly.size > 1 else 0.0
+                )
+            ratio = (
+                mean * np.sqrt(12.0) / risk_denominator
+                if risk_denominator
+                else 0.0
+            )
+            terminal_risk_score = terminal_multiple * ratio
+            bounded_bonus = float(
+                np.sign(terminal_risk_score)
+                * np.log1p(abs(terminal_risk_score))
+            )
+            objective_bonus.append(
+                torch.full_like(episode_return_to_go, bounded_bonus)
+            )
+        if self.config.risk_adjusted_objective_weight:
+            centered_returns = centered_returns + (
+                self.config.risk_adjusted_objective_weight
+                * torch.cat(objective_bonus)
+            )
         flat_log_terms = torch.stack(log_terms)
         active = torch.tensor(action_flags, device=self.device)
         advantages = centered_returns - self.baseline
@@ -396,14 +454,218 @@ class ReinforceTrainer:
             advantages=advantages.detach(),
         )
 
+    def evaluate_calibration(
+        self,
+        episodes: Sequence[Sequence[TrainingDecision]],
+        *,
+        minimum_selection_probability: float,
+    ) -> dict[str, float | int | None]:
+        """Score a model deterministically without changing training state."""
+        complete = tuple(tuple(episode) for episode in episodes if episode)
+        if not complete:
+            raise ValueError("calibration contains no decisions")
+        if not 0.0 <= minimum_selection_probability <= 1.0:
+            raise ValueError("minimum_selection_probability must be in [0, 1]")
+
+        self.model.eval()
+        rewards: list[float] = []
+        bce_values: list[Tensor] = []
+        selected_counts: list[int] = []
+        all_cash_decisions = 0
+        state = PortfolioState(
+            self.config.initial_account_value,
+            {},
+            self.config.initial_account_value,
+        )
+        previous_segment: int | None = None
+        prior_turnover = 0.0
+        with torch.no_grad():
+            for episode in complete:
+                for decision in episode:
+                    if previous_segment is not None and decision.segment != previous_segment:
+                        state = PortfolioState(
+                            self.config.initial_account_value,
+                            {},
+                            self.config.initial_account_value,
+                        )
+                        prior_turnover = 0.0
+                    previous_segment = decision.segment
+                    features = decision.stock_features.to(self.device)
+                    if self.normalizer is not None:
+                        features = self.normalizer.transform(features)
+                    if decision.has_execution_data:
+                        fill_prices = dict(decision.fill_prices or {})
+                        pre_trade = mark_to_market(state, fill_prices)
+                        state = replace(state, account_value=pre_trade)
+                        context = torch.tensor(
+                            [
+                                state.cash / pre_trade,
+                                decision.eligible_fraction,
+                                prior_turnover,
+                            ],
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                    else:
+                        context = decision.global_context.to(self.device)
+                    probabilities = self.model(features, context)
+                    valid = decision.label_mask.to(
+                        self.device, dtype=torch.bool
+                    )
+                    if valid.shape != probabilities.shape:
+                        raise ValueError("label mask must match scored symbol count")
+                    if torch.any(valid):
+                        labels = decision.labels.to(
+                            self.device, dtype=probabilities.dtype
+                        )
+                        bce_values.append(
+                            nn.functional.binary_cross_entropy(
+                                probabilities[valid], labels[valid], reduction="sum"
+                            )
+                        )
+
+                    excluded = set(decision.reward_excluded_symbols)
+                    candidates = []
+                    for index in range(probabilities.numel()):
+                        probability = float(probabilities[index].cpu())
+                        symbol = (
+                            decision.symbols[index]
+                            if decision.symbols
+                            else str(index)
+                        )
+                        if (
+                            probability > minimum_selection_probability
+                            and symbol not in excluded
+                        ):
+                            candidates.append((index, symbol, probability))
+                    ranked = sorted(
+                        candidates, key=lambda item: (-item[2], item[1])
+                    )[: self.config.number_stocks]
+                    selected_count = len(ranked)
+                    selected_counts.append(selected_count)
+                    if not selected_count:
+                        all_cash_decisions += 1
+
+                    if decision.has_execution_data:
+                        symbols = tuple(item[1] for item in ranked)
+                        selected_probabilities = tuple(item[2] for item in ranked)
+                        selection = Selection(
+                            ordered_symbols=symbols,
+                            selected_count=selected_count,
+                            probabilities=selected_probabilities,
+                            conceptual_slot_weights=(
+                                (1.0 / self.config.number_stocks,) * selected_count
+                            ),
+                            cash_slots=self.config.number_stocks - selected_count,
+                            cash_weight=(
+                                (self.config.number_stocks - selected_count)
+                                / self.config.number_stocks
+                            ),
+                            desired_integer_shares=None,
+                            decision_date=decision.fill_date,
+                            fill_date=decision.fill_date,
+                            status="ALL_CASH" if selected_count == 0 else "SELECTED",
+                            number_stocks=self.config.number_stocks,
+                        )
+                        result = rebalance(
+                            state,
+                            selection,
+                            fill_prices,
+                            commission_bps=self.config.commission_bps,
+                            slippage_bps=self.config.slippage_bps,
+                            impact_bps=self.config.impact_bps,
+                        )
+                        next_pre_trade = mark_to_market(
+                            result.state, dict(decision.next_fill_prices or {})
+                        )
+                        reward = realized_reward(
+                            result.account_value_after, next_pre_trade
+                        )
+                        state = replace(result.state, account_value=next_pre_trade)
+                        prior_turnover = result.turnover
+                    else:
+                        reward = decision.reward
+                    rewards.append(reward)
+
+        monthly_returns = np.expm1(np.asarray(rewards, dtype=np.float64))
+        cumulative_log_return = float(np.sum(rewards))
+        terminal_account_value = (
+            self.config.initial_account_value * float(np.exp(cumulative_log_return))
+        )
+        portfolio_return = float(np.expm1(cumulative_log_return))
+        sharpe_ratio: float | None = None
+        sortino_ratio: float | None = None
+        if monthly_returns.size > 1:
+            std = float(monthly_returns.std(ddof=1))
+            if std:
+                sharpe_ratio = float(
+                    monthly_returns.mean() / std * np.sqrt(12.0)
+                )
+        downside_returns = monthly_returns[monthly_returns < 0]
+        if downside_returns.size:
+            downside_deviation = float(
+                np.sqrt(np.mean(np.square(downside_returns)))
+            )
+            if downside_deviation:
+                sortino_ratio = float(
+                    monthly_returns.mean()
+                    * np.sqrt(12.0)
+                    / downside_deviation
+                )
+        valid_label_count = sum(
+            int(decision.label_mask.to(dtype=torch.bool).sum().item())
+            for episode in complete
+            for decision in episode
+        )
+        probability_bce = (
+            float(torch.stack(bce_values).sum().item() / valid_label_count)
+            if valid_label_count
+            else 0.0
+        )
+        selected_risk_ratio = (
+            sortino_ratio if self.config.risk_metric == "sortino" else sharpe_ratio
+        )
+        risk_adjusted_objective = (
+            terminal_account_value * selected_risk_ratio
+            if selected_risk_ratio is not None
+            else None
+        )
+        decision_count = len(rewards)
+        return {
+            "decision_count": decision_count,
+            "terminal_account_value": terminal_account_value,
+            "portfolio_return": portfolio_return,
+            "sharpe_ratio": sharpe_ratio,
+            "sortino_ratio": sortino_ratio,
+            "risk_metric": self.config.risk_metric,
+            "risk_adjusted_objective": risk_adjusted_objective,
+            "risk_adjusted_objective_weight": (
+                self.config.risk_adjusted_objective_weight
+            ),
+            "probability_bce": probability_bce,
+            "selection_coverage": (
+                float(sum(count > 0 for count in selected_counts) / decision_count)
+            ),
+            "mean_selected_fraction": (
+                float(
+                    np.mean(
+                        [
+                            count / self.config.number_stocks
+                            for count in selected_counts
+                        ]
+                    )
+                )
+            ),
+            "all_cash_decisions": all_cash_decisions,
+        }
+
     def _combine_losses(self, values: Sequence[LossBreakdown]) -> LossBreakdown:
         if len(values) == 1:
             return values[0]
-        weight = 1.0 / len(values)
         return LossBreakdown(
             loss=values[-1].loss,
-            policy_gradient=sum((item.policy_gradient for item in values), torch.tensor(0.0)) * weight,
-            probability_bce=sum((item.probability_bce for item in values), torch.tensor(0.0)) * weight,
+            policy_gradient=torch.stack([item.policy_gradient for item in values]).mean(),
+            probability_bce=torch.stack([item.probability_bce for item in values]).mean(),
             l2=values[-1].l2,
             grad_norm=float(np.mean([item.grad_norm for item in values])),
             baseline=self.baseline,
@@ -441,18 +703,26 @@ class ReinforceTrainer:
         destination.parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.checkpoint(), destination)
 
-    def load_checkpoint(self, payload: dict[str, object]) -> None:
+    def load_checkpoint(
+        self, payload: dict[str, object], *, inference_only: bool = False
+    ) -> None:
         """Restore a compatible checkpoint; corruption remains a hard error."""
         config = payload.get("config")
-        if not isinstance(config, dict) or config != asdict(self.config):
+        expected = asdict(self.config)
+        if isinstance(config, dict):
+            config = {**expected, **config}
+        if inference_only and isinstance(config, dict):
+            config = {**config, "device": expected["device"]}
+        if not isinstance(config, dict) or config != expected:
             raise ValueError("checkpoint training configuration is incompatible")
         model_state = payload.get("model_state_dict")
         optimizer_state = payload.get("optimizer_state_dict")
         if not isinstance(model_state, dict) or not isinstance(optimizer_state, dict):
             raise ValueError("checkpoint model or optimizer state is missing")
         self.model.load_state_dict(model_state, strict=True)
-        self.optimizer.load_state_dict(optimizer_state)
-        self.baseline = float(payload.get("baseline", 0.0))
+        if not inference_only:
+            self.optimizer.load_state_dict(optimizer_state)
+            self.baseline = float(payload.get("baseline", 0.0))
         normalizer = payload.get("normalizer")
         if normalizer is None:
             self.normalizer = None
@@ -460,10 +730,11 @@ class ReinforceTrainer:
             if not isinstance(normalizer, dict):
                 raise ValueError("checkpoint normalizer is invalid")
             self.normalizer = FeatureNormalizer.from_state_dict(normalizer)
-        generator_state = payload.get("generator_state")
-        if not isinstance(generator_state, Tensor):
-            raise ValueError("checkpoint RNG state is missing")
-        self.generator.set_state(generator_state)
+        if not inference_only:
+            generator_state = payload.get("generator_state")
+            if not isinstance(generator_state, Tensor):
+                raise ValueError("checkpoint RNG state is missing")
+            self.generator.set_state(generator_state)
 
     def checkpoint_hash(self) -> str:
         """Hash checkpoint values independently of PyTorch archive metadata."""

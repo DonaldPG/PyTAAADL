@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -11,17 +13,21 @@ import torch
 
 from pytaaadl_rl.artifacts import (
     RunManifest,
+    file_sha256,
     new_run,
     run_lock,
     save_manifest,
 )
 from pytaaadl_rl.cli import build_parser
-from pytaaadl_rl.config import ConfigError, load_config
-from pytaaadl_rl.data import audit_market_panel, load_market_panel
+from pytaaadl_rl.config import ConfigError, config_dict, load_config
+from pytaaadl_rl.data import MarketPanel, audit_market_panel, load_market_panel
 from pytaaadl_rl.features import FeatureNormalizer
 from pytaaadl_rl.policy import StockSelectionPolicy
 from pytaaadl_rl.environment import PortfolioState
-from pytaaadl_rl.training import ReinforceTrainer, TrainingConfig
+from pytaaadl_rl import experiments
+from pytaaadl_rl import evaluation
+from pytaaadl_rl.experiments import load_trainer_checkpoint
+from pytaaadl_rl.training import ReinforceTrainer, TrainingConfig, TrainingDecision
 
 
 def _config(tmp_path: Path):
@@ -108,8 +114,523 @@ def test_artifacts_duplicate_and_stale_lock_recovery(tmp_path) -> None:
     assert not (run_dir / ".lock.json").exists()
 
 
+def test_training_manifest_records_resolved_auto_device(tmp_path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr(experiments, "load_market_panel", lambda *args, **kwargs: None)
+    monkeypatch.setattr(experiments, "_input_hashes", lambda _config: {})
+
+    def stop_after_manifest(*args, **kwargs):
+        raise RuntimeError("stop after manifest")
+
+    monkeypatch.setattr(experiments, "run_lock", stop_after_manifest)
+    with pytest.raises(RuntimeError, match="stop after manifest"):
+        experiments.train_run(config)
+    manifests = list(config.artifacts.root.glob("*/manifest.json"))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text())
+    assert manifest["resolved_config"]["training"]["device"] == str(
+        experiments.resolve_device("auto")
+    )
+
+
+def test_progress_metrics_use_net_account_values_and_zero_risk_free_rate() -> None:
+    results = [
+        SimpleNamespace(
+            account_value_after=value,
+            selection=SimpleNamespace(fill_date=pd.Timestamp(date).date()),
+            status="SELECTED",
+        )
+        for value, date in [(99.0, "2021-01-04"), (110.0, "2021-02-02"), (105.0, "2021-03-02")]
+    ]
+    metrics = evaluation._progress_metrics(results, 100.0)
+    returns = np.array([0.10, 105.0 / 110.0 - 1.0])
+    assert metrics["terminal_account_value"] == 105.0
+    assert metrics["monthly_returns"] == pytest.approx(returns)
+    assert metrics["sharpe_ratio"] == pytest.approx(
+        returns.mean() / returns.std(ddof=1) * np.sqrt(12.0)
+    )
+    for item in results:
+        item.account_value_after = 100.0
+    assert evaluation._progress_metrics(results, 100.0)["sharpe_ratio"] is None
+
+
+def test_training_progress_formats_aligned_display_values() -> None:
+    policy = {
+        "terminal_account_value": 116318.15,
+        "sharpe_ratio": 1.167544289937077,
+        "sortino_ratio": 1.267544289937077,
+        "execution_data_unavailable": 0,
+    }
+    basket = {
+        "terminal_account_value": 117045.57,
+        "sharpe_ratio": 1.1995992713358585,
+        "sortino_ratio": 1.2995992713358585,
+        "execution_data_unavailable": 0,
+    }
+
+    row = experiments._training_table_row(
+        seed=0,
+        epoch=1,
+        epochs=100,
+        validation_year=2012,
+        policy_metrics=policy,
+        benchmark_metrics=basket,
+        beat_basket=True,
+        new_high_risk=True,
+        new_best_value_risk=True,
+        risk_metric="sortino",
+    )
+
+    assert "116,318" in row
+    assert "1.268" in row
+    assert "117,045" in row
+    assert "1.300" in row
+    assert row.endswith("0/0            x                 x                    x")
+    assert experiments._formatted_progress_metrics(policy, basket) == {
+        "policy_value": "116,318",
+        "policy_sortino": "1.268",
+        "basket_value": "117,045",
+        "basket_sortino": "1.300",
+        "unavailable_fills": "0/0",
+    }
+
+
+def test_relabel_training_decisions_preserves_features(tmp_path) -> None:
+    dates = pd.bdate_range("2020-01-01", periods=30)
+    prices = np.column_stack(
+        [
+            np.linspace(100.0, 130.0, len(dates)),
+            np.linspace(100.0, 105.0, len(dates)),
+        ]
+    )
+    panel = MarketPanel(
+        dates=tuple(value.date() for value in dates),
+        symbols=("A", "B"),
+        adjusted_close=prices,
+        source_path=tmp_path / "synthetic",
+        data_hash="synthetic",
+    )
+    pseudo = experiments.PseudoPricePanel.from_market_panel(
+        panel, np.ones(len(dates), dtype=bool)
+    )
+    decision = TrainingDecision(
+        stock_features=torch.randn(2, 3, 9),
+        global_context=torch.zeros(3),
+        labels=torch.zeros(2),
+        label_mask=torch.ones(2, dtype=torch.bool),
+        reward=0.0,
+        symbols=("A", "B"),
+        fill_date=dates[1].date(),
+    )
+
+    relabeled = experiments.relabel_training_decisions(
+        (decision,),
+        panel,
+        pseudo,
+        horizon_sessions=5,
+        threshold_percent=2.0,
+    )[0]
+
+    assert relabeled.stock_features is decision.stock_features
+    assert relabeled.symbols == decision.symbols
+    assert relabeled.fill_date == decision.fill_date
+    assert relabeled.labels.tolist() != decision.labels.tolist()
+
+
+def test_adaptive_threshold_uses_improvement_and_decline_schedule(tmp_path) -> None:
+    config = replace(
+        _config(tmp_path),
+        training=replace(
+            load_config(tmp_path / "experiment.toml").training,
+            adaptive_threshold_enabled=True,
+            adaptive_threshold_increase=0.1,
+            adaptive_threshold_decrease=0.05,
+            adaptive_threshold_patience=6,
+            adaptive_threshold_minimum=0.0,
+            adaptive_threshold_maximum=2.0,
+        ),
+    )
+    assert experiments._initial_threshold_percent(config) == 0.0
+
+    increased = experiments._adaptive_threshold_update(
+        current_threshold=0.5,
+        policy_risk=1.5,
+        basket_risk=1.2,
+        best_policy_risk=1.4,
+        epochs_since_high=0,
+        config=config,
+    )
+    assert increased[:4] == (0.6, 1.5, 0, True)
+    assert increased[4] == "new_policy_risk_high_and_beat_basket"
+
+    decreased = experiments._adaptive_threshold_update(
+        current_threshold=0.5,
+        policy_risk=1.0,
+        basket_risk=1.2,
+        best_policy_risk=1.5,
+        epochs_since_high=5,
+        config=config,
+    )
+    assert decreased[:4] == (0.45, 1.5, 0, False)
+    assert decreased[4] == "no_new_policy_risk_high"
+
+    reset_by_high = experiments._adaptive_threshold_update(
+        current_threshold=0.5,
+        policy_risk=1.4,
+        basket_risk=1.5,
+        best_policy_risk=1.3,
+        epochs_since_high=5,
+        config=config,
+    )
+    assert reset_by_high == (0.5, 1.4, 0, True, None)
+
+
+def test_progress_comparison_uses_full_basket_and_historical_policy_features(
+    tmp_path, monkeypatch
+) -> None:
+    dates = pd.bdate_range("2019-01-01", "2021-03-31")
+    values = np.column_stack(
+        [100.0 + np.arange(len(dates)) * slope for slope in (0.1, 0.2, 0.3)]
+    )
+    values[dates < "2020-12-01", 2] = np.nan
+    repeated = np.flatnonzero((dates >= "2020-12-01") & (dates <= "2020-12-10"))
+    values[repeated, 2] = 100.0
+    panel = MarketPanel(
+        dates=tuple(value.date() for value in dates),
+        symbols=("A", "B", "C"),
+        adjusted_close=values,
+        source_path=tmp_path / "synthetic",
+        data_hash="synthetic",
+    )
+    config = _config(tmp_path)
+    config = replace(
+        config,
+        strategy=replace(config.strategy, lookback_sessions=2),
+        costs=replace(config.costs, commission_bps=0.0, slippage_bps=0.0),
+    )
+    mask = np.array([value.year == 2021 for value in panel.dates])
+    basket_symbols = []
+    original = evaluation.eligible_universe_equal_weight
+
+    def capture(eligible_symbols, **kwargs):
+        basket_symbols.append(tuple(eligible_symbols))
+        return original(eligible_symbols, **kwargs)
+
+    monkeypatch.setattr(evaluation, "eligible_universe_equal_weight", capture)
+    decisions, basket = evaluation.prepare_progress_backtests(
+        panel, config, mask, np.zeros(len(mask), dtype=bool)
+    )
+    january, february, march = sorted(decisions)
+    assert basket_symbols[0] == ("A", "B")
+    assert basket_symbols[1] == ("A", "B", "C")
+    assert decisions[february].eligible_symbols == ("A", "B")
+    assert basket["first_fill_date"] == decisions[january].fill_date.isoformat()
+    assert basket["last_fill_date"] == decisions[march].fill_date.isoformat()
+    prices = panel.adjusted_close
+    january_index = panel.dates.index(decisions[january].fill_date)
+    february_index = panel.dates.index(decisions[february].fill_date)
+    march_index = panel.dates.index(decisions[march].fill_date)
+    january_shares = np.floor(50000.0 / prices[january_index, :2])
+    january_cash = 100000.0 - float(january_shares @ prices[january_index, :2])
+    february_value = january_cash + float(january_shares @ prices[february_index, :2])
+    february_shares = np.floor((february_value / 3.0) / prices[february_index])
+    february_cash = february_value - float(february_shares @ prices[february_index])
+    expected_terminal = february_cash + float(february_shares @ prices[march_index])
+    assert basket["terminal_account_value"] == pytest.approx(expected_terminal)
+    assert len(basket["monthly_returns"]) == 2
+    assert basket["execution_data_unavailable"] == 0
+    trainer = ReinforceTrainer(
+        StockSelectionPolicy(),
+        TrainingConfig(device="cpu", number_stocks=config.strategy.number_stocks),
+    )
+    before = trainer.checkpoint_hash()
+    policy = evaluation.progress_policy_backtest(trainer, panel, config, mask, decisions)
+    assert trainer.checkpoint_hash() == before
+    assert policy["first_fill_date"] == basket["first_fill_date"]
+    assert policy["last_fill_date"] == basket["last_fill_date"]
+
+
+def test_training_emits_epoch_inference_comparison(
+    tmp_path, synthetic_panel, monkeypatch, capsys
+) -> None:
+    config = _config(tmp_path)
+    config = replace(
+        config,
+        training=replace(
+            config.training, device="cpu", seeds=(0,), seed=0, epochs=1,
+            withheld_stock_fraction=0.0,
+        ),
+    )
+    decision = TrainingDecision(
+        stock_features=torch.randn(2, 3, 9),
+        global_context=torch.zeros(3),
+        labels=torch.tensor([1.0, 0.0]),
+        label_mask=torch.ones(2, dtype=torch.bool),
+        reward=0.01,
+    )
+    metadata = {
+        "decision_date": "2020-01-02",
+        "endpoint_date": "2020-01-03",
+        "next_fill_date": "2020-02-04",
+    }
+    mask = np.ones(len(synthetic_panel.dates), dtype=bool)
+    monkeypatch.setattr(experiments, "load_market_panel", lambda *args, **kwargs: synthetic_panel)
+    monkeypatch.setattr(experiments, "_input_hashes", lambda config: {})
+    monkeypatch.setattr(experiments, "resolve_year_split", lambda *args: (2020, (2021, 2022), (2020,)))
+    monkeypatch.setattr(experiments, "_split_masks", lambda *args, **kwargs: (mask, mask, ~mask))
+    monkeypatch.setattr(
+        experiments, "build_training_decisions",
+        lambda *args, **kwargs: ([decision, decision], [metadata, metadata]),
+    )
+    benchmark = {"terminal_account_value": 105.0, "sharpe_ratio": 0.5, "execution_data_unavailable": 0}
+    policy = {"terminal_account_value": 110.0, "sharpe_ratio": 1.0, "execution_data_unavailable": 0}
+    benchmark["sortino_ratio"] = 0.6
+    policy["sortino_ratio"] = 1.1
+    monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
+    monkeypatch.setattr(evaluation, "progress_policy_backtest", lambda *args: policy)
+
+    output = experiments.train_run(config)
+    events_path = Path(output["artifact_dir"]) / "events.jsonl"
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    progress = next(item for item in events if item["event"] == "epoch_backtest")
+    calibration = next(
+        item for item in events if item["event"] == "calibration_checkpoint"
+    )
+    assert progress["epoch"] == 1
+    assert progress["seed"] == 0
+    assert progress["role"] == "development_validation"
+    assert progress["risk_free_rate"] == 0.0
+    assert progress["policy"] == policy
+    assert progress["equal_weight_benchmark"] == benchmark
+    assert progress["display"] == {
+        "policy_value": "110",
+        "policy_sortino": "1.100",
+        "basket_value": "105",
+        "basket_sortino": "0.600",
+        "unavailable_fills": "0/0",
+    }
+    assert calibration["selected"] is True
+    assert calibration["decision_count"] == 1
+    assert "portfolio_return" in calibration
+    assert "sharpe_ratio" in calibration
+    assert "probability_bce" in calibration
+    assert "selection_coverage" in calibration
+    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 1
+    captured = capsys.readouterr()
+    assert "training:" in captured.out
+    assert "seed" in captured.out
+    assert "policy_value=110" not in captured.err
+    assert "policy_value=110" not in captured.out
+    assert progress["beat_basket"] is True
+    assert progress["new_high_risk"] is True
+    assert progress["new_best_value_risk"] is True
+
+
+@pytest.mark.parametrize("risk_metric", ["sortino", "sharpe"])
+@pytest.mark.parametrize("mode", ["normal", "resume", "undefined"])
+def test_training_saves_only_new_policy_value_risk_highs(
+    tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
+) -> None:
+    config = _config(tmp_path)
+    config = replace(
+        config,
+        training=replace(
+            config.training, device="cpu", seeds=(0,), seed=0, epochs=6,
+            withheld_stock_fraction=0.0, risk_metric=risk_metric,
+        ),
+    )
+    decision = TrainingDecision(
+        stock_features=torch.randn(2, 3, 9),
+        global_context=torch.zeros(3),
+        labels=torch.tensor([1.0, 0.0]),
+        label_mask=torch.ones(2, dtype=torch.bool),
+        reward=0.01,
+    )
+    metadata = {
+        "decision_date": "2020-01-02",
+        "endpoint_date": "2020-01-03",
+        "next_fill_date": "2020-02-04",
+    }
+    mask = np.ones(len(synthetic_panel.dates), dtype=bool)
+    monkeypatch.setattr(experiments, "load_market_panel", lambda *args, **kwargs: synthetic_panel)
+    monkeypatch.setattr(experiments, "_input_hashes", lambda config: {})
+    monkeypatch.setattr(experiments, "resolve_year_split", lambda *args: (2020, (2021, 2022), (2020,)))
+    monkeypatch.setattr(experiments, "_split_masks", lambda *args, **kwargs: (mask, mask, ~mask))
+    monkeypatch.setattr(
+        experiments, "build_training_decisions",
+        lambda *args, **kwargs: ([decision, decision], [metadata, metadata]),
+    )
+    monkeypatch.setattr(
+        ReinforceTrainer, "train_episodes",
+        lambda *args: SimpleNamespace(loss=1.0, probability_bce=1.0, policy_gradient=1.0, grad_norm=1.0),
+    )
+    calibration_scores = iter(
+        [1, 2, 100, 100, 100, 100, 100, 100, 1]
+        if mode == "resume" else [1, 2, 100, 100, 100, 1]
+    )
+    def calibration(*args, **kwargs):
+        score = next(calibration_scores)
+        return {
+            "terminal_account_value": float(score),
+            "sortino_ratio": 1.0, "sharpe_ratio": 1.0,
+            "portfolio_return": 0.0, "probability_bce": 1.0,
+            "selection_coverage": 1.0,
+        }
+    monkeypatch.setattr(ReinforceTrainer, "evaluate_calibration", calibration)
+    benchmark = {
+        "terminal_account_value": 105.0, "sharpe_ratio": 0.5,
+        "sortino_ratio": 0.5, "execution_data_unavailable": 0,
+    }
+    values = [
+        (100.0, None), (110.0, 1.1), (110.0, 1.1),
+        (120.0, 0.9), (999.0, None), (130.0, 1.0),
+    ]
+    if mode == "resume":
+        values = values[:4] + [None] + values[2:]
+    elif mode == "undefined":
+        values = [(100.0, None)] * 6
+    values_and_risks = iter(values)
+    def backtest(*args):
+        result = next(values_and_risks)
+        if result is None:
+            raise KeyboardInterrupt
+        value, risk = result
+        return {
+            "terminal_account_value": value, "sharpe_ratio": 2.0,
+            "sortino_ratio": 2.0, f"{risk_metric}_ratio": risk,
+            "execution_data_unavailable": 0,
+        }
+    monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
+    monkeypatch.setattr(evaluation, "progress_policy_backtest", backtest)
+
+    if mode == "undefined":
+        with pytest.raises(experiments.ArtifactError, match="no finite development"):
+            experiments.train_run(config)
+        run_dir = next(config.artifacts.root.iterdir())
+        assert not list((run_dir / "checkpoints").glob("*.pt"))
+        return
+    if mode == "resume":
+        with pytest.raises(KeyboardInterrupt):
+            experiments.train_run(config)
+        run_dir = next(config.artifacts.root.iterdir())
+        output = experiments.train_run(config, resume=run_dir.name)
+    else:
+        output = experiments.train_run(config)
+    run_dir = Path(output["artifact_dir"])
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    progress = [item for item in events if item["event"] == "epoch_backtest"]
+    expected_highs = [False, True, False, False, False, True]
+    if mode == "resume":
+        expected_highs = [False, True, False, False, False, False, False, True]
+    assert [item["new_best_value_risk"] for item in progress] == expected_highs
+    assert [item["epoch"] for item in manifest["checkpoints"]] == [2, 6]
+    assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == pytest.approx([121.0, 130.0])
+    assert [item["selected"] for item in manifest["checkpoints"]] == [True, False]
+    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 2
+    assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
+        "seed-0-epoch-00002.pt", "seed-0-epoch-00006.pt",
+    ]
+    rows = [line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("0  ")]
+    assert [row[-1] == "x" for row in rows] == expected_highs
+
+
+def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:
+    config = replace(
+        _config(tmp_path),
+        training=replace(load_config(tmp_path / "experiment.toml").training, device="cpu"),
+    )
+    run_dir, manifest = new_run(config, {"hdf5": "a", "symbols": "b"})
+    first = ReinforceTrainer(
+        StockSelectionPolicy(),
+        TrainingConfig(seed=0, device="cpu"),
+    )
+    first_payload = first.checkpoint()
+    first_payload["config_hash"] = sha256(
+        json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    first_parameter = next(
+        iter(first_payload["model_state_dict"].values())
+    ).clone()
+    first_path = run_dir / "checkpoints" / "seed-0-epoch-00001.pt"
+    torch.save(first_payload, first_path)
+    manifest.checkpoints.append(
+        {
+            "path": "checkpoints/" + first_path.name,
+            "epoch": 1,
+            "seed": 0,
+            "sha256": file_sha256(first_path),
+            "selected": True,
+        }
+    )
+
+    with torch.no_grad():
+        for parameter in first.model.parameters():
+            parameter.add_(1.0)
+    latest_path = run_dir / "checkpoints" / "seed-0-epoch-00002.pt"
+    latest_payload = first.checkpoint()
+    latest_payload["config_hash"] = first_payload["config_hash"]
+    torch.save(latest_payload, latest_path)
+    manifest.checkpoints.append(
+        {
+            "path": "checkpoints/" + latest_path.name,
+            "epoch": 2,
+            "seed": 0,
+            "sha256": file_sha256(latest_path),
+            "selected": False,
+        }
+    )
+
+    loaded, payload = load_trainer_checkpoint(run_dir, manifest)
+
+    assert payload["model_state_dict"].keys() == first_payload["model_state_dict"].keys()
+    torch.testing.assert_close(
+        next(loaded.model.parameters()).cpu(),
+        first_parameter,
+    )
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_gpu_checkpoint_loads_for_inference_on_gpu_and_cpu(tmp_path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    config = replace(config, training=replace(config.training, device="mps"))
+    run_dir, manifest = new_run(config, {"hdf5": "a", "symbols": "b"})
+    trainer = ReinforceTrainer(StockSelectionPolicy(), TrainingConfig(device="mps"))
+    payload = trainer.checkpoint()
+    payload["config_hash"] = sha256(
+        json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    path = run_dir / "checkpoints" / "seed-0-epoch-00001.pt"
+    torch.save(payload, path)
+    manifest.checkpoints.append(
+        {"path": "checkpoints/" + path.name, "epoch": 1, "seed": 0, "sha256": file_sha256(path)}
+    )
+
+    loaded, _ = load_trainer_checkpoint(run_dir, manifest)
+    assert loaded.device.type == "mps"
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    loaded_cpu, _ = load_trainer_checkpoint(run_dir, manifest)
+    assert loaded_cpu.device.type == "cpu"
+    torch.testing.assert_close(
+        next(loaded.model.parameters()).cpu(), next(loaded_cpu.model.parameters())
+    )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available(), reason="MPS unavailable"
+            ),
+        ),
+    ],
+)
 def test_recommend_is_read_only_and_uses_saved_checkpoint(
-    tmp_path, synthetic_panel, monkeypatch
+    tmp_path, synthetic_panel, monkeypatch, device
 ) -> None:
     from pytaaadl_rl import evaluation
 
@@ -175,7 +696,7 @@ def test_recommend_is_read_only_and_uses_saved_checkpoint(
     save_manifest(run_dir, manifest)
     trainer = ReinforceTrainer(
         StockSelectionPolicy(),
-        TrainingConfig(seed=0, number_stocks=2),
+        TrainingConfig(seed=0, number_stocks=2, device=device),
         normalizer=FeatureNormalizer.fit(np.ones((1, 2, 9), dtype=np.float32)),
     )
     monkeypatch.setattr(evaluation, "_panel_from_config", lambda _config: synthetic_panel)

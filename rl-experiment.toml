@@ -23,7 +23,7 @@ fractional_shares = false
 [training]
 seed = 0
 seeds = [0, 1, 2, 3, 4]
-device = "cpu"
+device = "auto"
 convolution_mode = "causal"
 validation_year = 0
 withheld_stock_fraction = 0.20
@@ -36,7 +36,15 @@ discount_factor = 0.99
 baseline_update_rate = 0.01
 gradient_clip_norm = 5.0
 deterministic = true
-split_mode = "leave-year-out"
+split_mode = "walk-forward"
+risk_metric = "sortino"
+risk_adjusted_objective_weight = 1.0
+adaptive_threshold_enabled = true
+adaptive_threshold_increase = 0.1
+adaptive_threshold_decrease = 0.05
+adaptive_threshold_patience = 6
+adaptive_threshold_minimum = 0.0
+adaptive_threshold_maximum = 2.0
 
 [artifacts]
 root = "../pyTAAA_runs/rl-mode"

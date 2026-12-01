@@ -45,7 +45,7 @@ class CostsConfig:
 class TrainingRuntimeConfig:
     seed: int = 0
     seeds: tuple[int, ...] = (0, 1, 2, 3, 4)
-    device: str = "cpu"
+    device: str = "auto"
     convolution_mode: str = "causal"
     validation_year: int = 0
     withheld_stock_fraction: float = 0.20
@@ -59,6 +59,14 @@ class TrainingRuntimeConfig:
     gradient_clip_norm: float = 5.0
     deterministic: bool = True
     split_mode: str = "leave-year-out"
+    risk_metric: str = "sortino"
+    risk_adjusted_objective_weight: float = 1.0
+    adaptive_threshold_enabled: bool = False
+    adaptive_threshold_increase: float = 0.1
+    adaptive_threshold_decrease: float = 0.05
+    adaptive_threshold_patience: int = 6
+    adaptive_threshold_minimum: float = 0.0
+    adaptive_threshold_maximum: float = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +135,12 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         if any(isinstance(item, bool) or not isinstance(item, int) for item in value):
             raise ConfigError("training.seeds must contain only integers")
         return tuple(value)
-    if name in {"fractional_shares", "holdout_approved", "deterministic"}:
+    if name in {
+        "fractional_shares",
+        "holdout_approved",
+        "deterministic",
+        "adaptive_threshold_enabled",
+    }:
         if not isinstance(value, bool):
             raise ConfigError(f"{section}.{name} must be boolean")
         return value
@@ -137,6 +150,7 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "device",
         "split_mode",
         "convolution_mode",
+        "risk_metric",
     }:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{section}.{name} must be a nonempty string")
@@ -150,6 +164,7 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "epochs",
         "batch_size",
         "maximum_repeated_sessions_per_month",
+        "adaptive_threshold_patience",
     }:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ConfigError(f"{section}.{name} must be an integer")
@@ -249,6 +264,7 @@ def validate_config(config: ExperimentConfig) -> None:
         ("number_stocks", strategy.number_stocks),
         ("epochs", training.epochs),
         ("batch_size", training.batch_size),
+        ("adaptive_threshold_patience", training.adaptive_threshold_patience),
     ):
         if value < 1:
             raise ConfigError(f"{name} must be positive")
@@ -284,8 +300,21 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("baseline_update_rate must be in [0, 1]")
     if training.validation_year < 0:
         raise ConfigError("validation_year must be zero or a calendar year")
+    if training.adaptive_threshold_minimum > training.adaptive_threshold_maximum:
+        raise ConfigError(
+            "adaptive threshold minimum cannot exceed maximum"
+        )
+    if (
+        training.adaptive_threshold_increase < 0
+        or training.adaptive_threshold_decrease < 0
+    ):
+        raise ConfigError("adaptive threshold adjustments cannot be negative")
     if training.split_mode not in {"leave-year-out", "walk-forward"}:
         raise ConfigError("split_mode must be leave-year-out or walk-forward")
+    if training.risk_metric not in {"sortino", "sharpe"}:
+        raise ConfigError("risk_metric must be sortino or sharpe")
+    if training.risk_adjusted_objective_weight < 0:
+        raise ConfigError("risk_adjusted_objective_weight cannot be negative")
     if training.convolution_mode not in {"causal", "same"}:
         raise ConfigError("convolution_mode must be causal or same")
     if any(seed < 0 for seed in training.seeds) or training.seed < 0:
@@ -314,7 +343,7 @@ def config_dict(config: ExperimentConfig) -> dict[str, Any]:
 
 
 def config_from_dict(values: Mapping[str, Any]) -> ExperimentConfig:
-    """Reconstruct a resolved manifest configuration, rejecting schema drift."""
+    """Reconstruct a resolved manifest configuration with compatible defaults."""
     if set(values) != set(_SECTIONS):
         raise ConfigError(
             f"config sections do not match schema: {sorted(set(values))}"
@@ -327,9 +356,10 @@ def config_from_dict(values: Mapping[str, Any]) -> ExperimentConfig:
         unknown = _unknown_keys(section, raw)
         if unknown:
             raise ConfigError(f"unknown resolved config key(s) in {section}")
+        resolved = {**DEFAULTS[section], **raw}
         kwargs = {
             name: _coerce_value(section, name, value)
-            for name, value in raw.items()
+            for name, value in resolved.items()
         }
         # Paths in manifests are already absolute; no second TOML-relative pass.
         built[section] = dataclass_type(**kwargs)

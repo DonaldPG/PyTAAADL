@@ -6,7 +6,9 @@ from dataclasses import replace
 from datetime import date
 from hashlib import sha256
 import json
+import math
 import random
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,10 +36,10 @@ from .features import (
 from .policy import StockSelectionPolicy
 from .splits import PseudoPricePanel, contiguous_segments
 from .training import (
-    LossBreakdown,
     ReinforceTrainer,
     TrainingConfig,
     TrainingDecision,
+    resolve_device,
 )
 
 
@@ -267,6 +269,52 @@ def build_training_decisions(
     return tuple(decisions), metadata
 
 
+def relabel_training_decisions(
+    decisions: Sequence[TrainingDecision],
+    panel: MarketPanel,
+    pseudo: PseudoPricePanel,
+    *,
+    horizon_sessions: int,
+    threshold_percent: float,
+) -> tuple[TrainingDecision, ...]:
+    """Replace threshold-dependent labels without rebuilding features."""
+    fill_indexes = {value: index for index, value in enumerate(panel.dates)}
+    symbol_indexes = {symbol: index for index, symbol in enumerate(panel.symbols)}
+    threshold = threshold_percent / 100.0
+    relabeled: list[TrainingDecision] = []
+    for decision in decisions:
+        if decision.fill_date is None:
+            raise MarketDataError("training decision is missing its fill date")
+        try:
+            fill_index = fill_indexes[decision.fill_date]
+        except KeyError as exc:
+            raise MarketDataError(
+                f"training fill date {decision.fill_date} is not in the market panel"
+            ) from exc
+        endpoint = fill_index + horizon_sessions
+        if endpoint >= len(panel.dates):
+            raise MarketDataError("training decision endpoint is outside the panel")
+        positions = [symbol_indexes[symbol] for symbol in decision.symbols]
+        active_fills = np.asarray(
+            [pseudo.prices[fill_index, position] for position in positions]
+        )
+        active_endpoints = np.asarray(
+            [pseudo.prices[endpoint, position] for position in positions]
+        )
+        labels = np.asarray(
+            (active_endpoints / active_fills - 1.0) >= threshold,
+            dtype=np.float32,
+        )
+        if not np.isfinite(labels).all():
+            raise MarketDataError(
+                f"training labels are invalid at fill {decision.fill_date}"
+            )
+        relabeled.append(
+            replace(decision, labels=torch.from_numpy(labels))
+        )
+    return tuple(relabeled)
+
+
 def _input_hashes(config: ExperimentConfig) -> dict[str, str]:
     return {
         "hdf5": file_sha256(config.data.hdf5_path),
@@ -291,6 +339,153 @@ def _episode_groups(
     return tuple(episodes)
 
 
+def _calibration_score(
+    metrics: dict[str, Any], risk_metric: str = "sortino"
+) -> tuple[float, float, float, float, float]:
+    risk_ratio = metrics.get(f"{risk_metric}_ratio")
+    combined = (
+        float(metrics["terminal_account_value"]) * float(risk_ratio)
+        if risk_ratio is not None
+        else float("-inf")
+    )
+    return (
+        combined,
+        float(metrics["portfolio_return"]),
+        float(risk_ratio) if risk_ratio is not None else float("-inf"),
+        -float(metrics["probability_bce"]),
+        float(metrics["selection_coverage"]),
+    )
+
+
+def _format_optional_float(value: Any, *, decimals: int = 3) -> str:
+    if value is None:
+        return "-"
+    return f"{float(value):.{decimals}f}"
+
+
+def _format_account_value(value: Any) -> str:
+    return f"{int(float(value)):,}"
+
+
+def _training_table_header(*, epochs: int, risk_metric: str) -> str:
+    width = max(len(str(epochs)), 5)
+    return (
+        f"{'seed':>4}  {'epoch':>{width}}  {'development_year':>16}  "
+        f"{'policy_value':>13}  {f'policy_{risk_metric}':>13}  "
+        f"{'basket_value':>13}  {f'basket_{risk_metric}':>13}  "
+        f"{'unavailable_fills':>17}  {'beat_basket':>11}  "
+        f"{f'new_high_{risk_metric}':>16}  {'new_best_value_risk':>19}"
+    )
+
+
+def _training_table_row(
+    *,
+    seed: int,
+    epoch: int,
+    epochs: int,
+    validation_year: int,
+    policy_metrics: dict[str, Any],
+    benchmark_metrics: dict[str, Any],
+    beat_basket: bool,
+    new_high_risk: bool,
+    new_best_value_risk: bool,
+    risk_metric: str,
+) -> str:
+    width = max(len(str(epochs)), 5)
+    unavailable = (
+        f"{policy_metrics['execution_data_unavailable']}/"
+        f"{benchmark_metrics['execution_data_unavailable']}"
+    )
+    return (
+        f"{seed:>4}  {epoch:>{width}}  {validation_year:>16}  "
+        f"{_format_account_value(policy_metrics['terminal_account_value']):>13}  "
+        f"{_format_optional_float(policy_metrics[f'{risk_metric}_ratio']):>13}  "
+        f"{_format_account_value(benchmark_metrics['terminal_account_value']):>13}  "
+        f"{_format_optional_float(benchmark_metrics[f'{risk_metric}_ratio']):>13}  "
+        f"{unavailable:>17}  {'x' if beat_basket else '':>11}  "
+        f"{'x' if new_high_risk else '':>16}  "
+        f"{'x' if new_best_value_risk else '':>19}"
+    )
+
+
+def _formatted_progress_metrics(
+    policy_metrics: dict[str, Any],
+    benchmark_metrics: dict[str, Any],
+    risk_metric: str = "sortino",
+) -> dict[str, str]:
+    return {
+        "policy_value": _format_account_value(
+            policy_metrics["terminal_account_value"]
+        ),
+        f"policy_{risk_metric}": _format_optional_float(
+            policy_metrics[f"{risk_metric}_ratio"]
+        ),
+        "basket_value": _format_account_value(
+            benchmark_metrics["terminal_account_value"]
+        ),
+        f"basket_{risk_metric}": _format_optional_float(
+            benchmark_metrics[f"{risk_metric}_ratio"]
+        ),
+        "unavailable_fills": (
+            f"{policy_metrics['execution_data_unavailable']}/"
+            f"{benchmark_metrics['execution_data_unavailable']}"
+        ),
+    }
+
+
+def _initial_threshold_percent(config: ExperimentConfig) -> float:
+    if config.training.adaptive_threshold_enabled:
+        return config.training.adaptive_threshold_minimum
+    return config.strategy.threshold_percent
+
+
+def _adaptive_threshold_update(
+    *,
+    current_threshold: float,
+    policy_risk: float | None,
+    basket_risk: float | None,
+    best_policy_risk: float | None,
+    epochs_since_high: int,
+    config: ExperimentConfig,
+) -> tuple[float, float | None, int, bool, str | None]:
+    training = config.training
+    new_high = policy_risk is not None and (
+        best_policy_risk is None or policy_risk > best_policy_risk
+    )
+    next_best = policy_risk if new_high else best_policy_risk
+    beats_basket = (
+        policy_risk is not None
+        and basket_risk is not None
+        and policy_risk > basket_risk
+    )
+    next_epochs_since_high = 0 if new_high else epochs_since_high + 1
+    next_threshold = current_threshold
+    reason: str | None = None
+    if training.adaptive_threshold_enabled and new_high and beats_basket:
+        next_threshold = min(
+            training.adaptive_threshold_maximum,
+            current_threshold + training.adaptive_threshold_increase,
+        )
+        reason = "new_policy_risk_high_and_beat_basket"
+    elif (
+        training.adaptive_threshold_enabled
+        and next_epochs_since_high >= training.adaptive_threshold_patience
+    ):
+        next_threshold = max(
+            training.adaptive_threshold_minimum,
+            current_threshold - training.adaptive_threshold_decrease,
+        )
+        next_epochs_since_high = 0
+        reason = "no_new_policy_risk_high"
+    return (
+        next_threshold,
+        next_best,
+        next_epochs_since_high,
+        new_high,
+        reason,
+    )
+
+
 def train_run(
     config: ExperimentConfig,
     *,
@@ -298,6 +493,12 @@ def train_run(
     recover_lock: bool = False,
     recover_failed: bool = False,
 ) -> dict[str, Any]:
+    config = replace(
+        config,
+        training=replace(
+            config.training, device=str(resolve_device(config.training.device))
+        ),
+    )
     panel = load_market_panel(
         config.data.hdf5_path,
         key=config.data.hdf5_key,
@@ -318,6 +519,10 @@ def train_run(
             manifest.software_status = "running"
             append_event(run_dir, {"event": "training_started"})
             save_manifest(run_dir, manifest)
+            print(
+                f"train: run {manifest.run_id}, device={config.training.device}; preparing data",
+                file=sys.stderr, flush=True,
+            )
             write_config_toml(config, run_dir / "config.toml")
             validation_year, locked_years, development_years = resolve_year_split(
                 panel, config
@@ -349,10 +554,20 @@ def train_run(
                 split_at = max(1, len(training) - 1)
                 calibration_start = split_at
             strict_train = training[:split_at]
+            calibration = training[calibration_start:]
             if not strict_train or calibration_start >= len(training):
                 raise MarketDataError("nonempty calibration slice could not be formed")
             normalizer = FeatureNormalizer.fit(
                 [decision.stock_features for decision in strict_train]
+            )
+            from .evaluation import prepare_progress_backtests, progress_policy_backtest
+
+            print(
+                f"train: preparing inference comparison for development year {validation_year}",
+                file=sys.stderr, flush=True,
+            )
+            progress_decisions, benchmark_metrics = prepare_progress_backtests(
+                panel, config, validation_mask, holdout_mask
             )
             trainer_config = TrainingConfig(
                 learning_rate=config.training.learning_rate,
@@ -372,13 +587,18 @@ def train_run(
                 slippage_bps=config.costs.slippage_bps,
                 impact_bps=config.costs.impact_bps,
                 convolution_mode=config.training.convolution_mode,
+                risk_metric=config.training.risk_metric,
+                risk_adjusted_objective_weight=(
+                    config.training.risk_adjusted_objective_weight
+                ),
             )
             config_hash = sha256(
                 json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
             ).hexdigest()
-            seed_metrics: dict[str, dict[str, float | int]] = {}
+            seed_metrics: dict[str, dict[str, Any]] = {}
             primary_loss = None
             all_seeds = tuple(dict.fromkeys(config.training.seeds))
+            table_started = False
             for seed in all_seeds:
                 seed_config = replace(trainer_config, seed=seed)
                 trainer = ReinforceTrainer(
@@ -387,15 +607,87 @@ def train_run(
                     normalizer=normalizer,
                 )
                 start_epoch = 0
+                seed_records = [
+                    item
+                    for item in manifest.checkpoints
+                    if int(item.get("seed", config.training.seed)) == seed
+                ]
+                best_record = next(
+                    (item for item in reversed(seed_records) if item.get("selected")),
+                    None,
+                )
+                best_score = (
+                    _calibration_score(
+                        best_record["calibration"], config.training.risk_metric
+                    )
+                    if best_record is not None and "calibration" in best_record
+                    else None
+                )
+                latest_record = (
+                    max(seed_records, key=lambda item: item["epoch"])
+                    if seed_records
+                    else None
+                )
+                if latest_record is not None and latest_record.get("policy_value_risk") is None:
+                    raise ArtifactError(
+                        f"seed {seed} checkpoint is missing its development policy value "
+                        "* risk score; cannot safely resume"
+                    )
+                best_value_risk = (
+                    float(latest_record["policy_value_risk"])
+                    if latest_record is not None
+                    and latest_record.get("policy_value_risk") is not None
+                    else None
+                )
+                current_threshold = float(
+                    (latest_record or {}).get(
+                        "next_threshold_percent",
+                        _initial_threshold_percent(config),
+                    )
+                )
+                best_policy_risk = (
+                    float(latest_record["best_policy_risk"])
+                    if latest_record is not None
+                    and latest_record.get("best_policy_risk") is not None
+                    else None
+                )
+                threshold_epochs_since_high = int(
+                    (latest_record or {}).get("threshold_epochs_since_high", 0)
+                )
+                if current_threshold != config.strategy.threshold_percent:
+                    threshold_training = relabel_training_decisions(
+                        training,
+                        panel,
+                        pseudo,
+                        horizon_sessions=config.strategy.horizon_sessions,
+                        threshold_percent=current_threshold,
+                    )
+                    strict_train = threshold_training[:split_at]
+                    calibration = threshold_training[calibration_start:]
+                else:
+                    strict_train = training[:split_at]
+                    calibration = training[calibration_start:]
+                initial_threshold_event = {
+                    "event": "threshold_initialized",
+                    "seed": seed,
+                    "epoch": start_epoch,
+                    "threshold_percent": current_threshold,
+                    "adaptive": config.training.adaptive_threshold_enabled,
+                    "display": {
+                        "threshold_percent": f"{current_threshold:.3f}",
+                    },
+                }
+                append_event(run_dir, initial_threshold_event)
+                print(
+                    f"threshold: seed={seed} initial "
+                    f"threshold_percent={current_threshold:.3f} "
+                    f"adaptive={str(config.training.adaptive_threshold_enabled).lower()}",
+                    flush=True,
+                )
                 if resume:
-                    records = [
-                        item
-                        for item in manifest.checkpoints
-                        if int(item.get("seed", config.training.seed)) == seed
-                    ]
-                    if records:
+                    if seed_records:
                         checkpoint_record = max(
-                            records, key=lambda item: item["epoch"]
+                            seed_records, key=lambda item: item["epoch"]
                         )
                         checkpoint_path = run_dir / str(checkpoint_record["path"])
                         if (
@@ -419,86 +711,232 @@ def train_run(
                         start_epoch = int(payload["epoch"])
                 last_loss = None
                 for epoch in range(start_epoch + 1, config.training.epochs + 1):
+                    if not table_started:
+                        print("training:", flush=True)
+                        print(
+                            _training_table_header(
+                                epochs=config.training.epochs,
+                                risk_metric=config.training.risk_metric,
+                            ),
+                            flush=True,
+                        )
+                        table_started = True
                     last_loss = trainer.train_episodes(
                         _episode_groups(strict_train)
                     )
-                    checkpoint = trainer.checkpoint()
-                    checkpoint.update(
-                        {
-                            "epoch": epoch,
-                            "seed": seed,
-                            "config_hash": config_hash,
-                            "python_rng_state": random.getstate(),
-                            "numpy_rng_state": np.random.get_state(),
-                            "torch_rng_state": torch.get_rng_state(),
-                            "cuda_rng_states": (
-                                torch.cuda.get_rng_state_all()
-                                if torch.cuda.is_available()
-                                else []
-                            ),
-                            "scheduler_state_dict": None,
-                            "run_id": manifest.run_id,
-                        }
+                    calibration_metrics = trainer.evaluate_calibration(
+                        _episode_groups(calibration),
+                        minimum_selection_probability=(
+                            config.strategy.minimum_selection_probability
+                        ),
                     )
-                    checkpoint_name = f"seed-{seed}-epoch-{epoch:05d}.pt"
-                    atomic_torch_save(
-                        checkpoint, run_dir / "checkpoints" / checkpoint_name
+                    calibration_score = _calibration_score(
+                        calibration_metrics, config.training.risk_metric
                     )
-                    checkpoint_hash = file_sha256(
-                        run_dir / "checkpoints" / checkpoint_name
+                    policy_metrics = progress_policy_backtest(
+                        trainer, panel, config, validation_mask, progress_decisions
                     )
-                    manifest.checkpoints.append(
-                        {
+                    risk_key = f"{config.training.risk_metric}_ratio"
+                    policy_risk = policy_metrics[risk_key]
+                    basket_risk = benchmark_metrics[risk_key]
+                    value_risk = (
+                        float(policy_metrics["terminal_account_value"]) * float(policy_risk)
+                        if policy_risk is not None
+                        else None
+                    )
+                    new_best_value_risk = (
+                        value_risk is not None
+                        and math.isfinite(value_risk)
+                        and (best_value_risk is None or value_risk > best_value_risk)
+                    )
+                    selected = new_best_value_risk and (
+                        best_score is None or calibration_score > best_score
+                    )
+                    beat_basket = (
+                        policy_risk is not None
+                        and basket_risk is not None
+                        and policy_risk > basket_risk
+                    )
+                    (
+                        next_threshold,
+                        best_policy_risk,
+                        threshold_epochs_since_high,
+                        new_high_risk,
+                        threshold_reason,
+                    ) = _adaptive_threshold_update(
+                        current_threshold=current_threshold,
+                        policy_risk=policy_risk,
+                        basket_risk=basket_risk,
+                        best_policy_risk=best_policy_risk,
+                        epochs_since_high=threshold_epochs_since_high,
+                        config=config,
+                    )
+                    if new_best_value_risk:
+                        checkpoint = trainer.checkpoint()
+                        checkpoint.update(
+                            {
+                                "epoch": epoch,
+                                "seed": seed,
+                                "config_hash": config_hash,
+                                "python_rng_state": random.getstate(),
+                                "numpy_rng_state": np.random.get_state(),
+                                "torch_rng_state": torch.get_rng_state(),
+                                "cuda_rng_states": (
+                                    torch.cuda.get_rng_state_all()
+                                    if torch.cuda.is_available()
+                                    else []
+                                ),
+                                "scheduler_state_dict": None,
+                                "run_id": manifest.run_id,
+                                "threshold_percent": current_threshold,
+                            }
+                        )
+                        checkpoint_name = f"seed-{seed}-epoch-{epoch:05d}.pt"
+                        atomic_torch_save(
+                            checkpoint, run_dir / "checkpoints" / checkpoint_name
+                        )
+                        checkpoint_hash = file_sha256(
+                            run_dir / "checkpoints" / checkpoint_name
+                        )
+                        checkpoint_record = {
                             "path": f"checkpoints/{checkpoint_name}",
                             "epoch": epoch,
                             "seed": seed,
                             "sha256": checkpoint_hash,
+                            "selected": selected,
+                            "calibration": calibration_metrics,
+                            "training_metrics": {
+                                "loss": float(last_loss.loss),
+                                "probability_bce": float(last_loss.probability_bce),
+                                "policy_gradient": float(last_loss.policy_gradient),
+                                "grad_norm": last_loss.grad_norm,
+                            },
+                            "policy_value_risk": value_risk,
+                            "threshold_percent": current_threshold,
+                            "next_threshold_percent": next_threshold,
+                            "best_policy_risk": best_policy_risk,
+                            "threshold_epochs_since_high": threshold_epochs_since_high,
                         }
-                    )
-                    save_manifest(run_dir, manifest)
+                        if selected:
+                            for record in seed_records:
+                                record["selected"] = False
+                            best_score = calibration_score
+                            best_record = checkpoint_record
+                        best_value_risk = value_risk
+                        manifest.checkpoints.append(checkpoint_record)
+                        seed_records.append(checkpoint_record)
+                        save_manifest(run_dir, manifest)
+                        append_event(
+                            run_dir,
+                            {
+                                "event": "checkpoint_saved",
+                                "epoch": epoch,
+                                "seed": seed,
+                                "selected": selected,
+                            },
+                        )
                     append_event(
                         run_dir,
                         {
-                            "event": "checkpoint_saved",
-                            "epoch": epoch,
+                            "event": "calibration_checkpoint",
                             "seed": seed,
+                            "epoch": epoch,
+                            "selected": selected,
+                            **calibration_metrics,
                         },
                     )
-                if last_loss is None:
-                    record = max(
-                        (
-                            item
-                            for item in manifest.checkpoints
-                            if int(item.get("seed", seed)) == seed
+                    progress = {
+                        "event": "epoch_backtest",
+                        "seed": seed,
+                        "epoch": epoch,
+                        "role": "development_validation",
+                        "validation_year": validation_year,
+                        "risk_free_rate": 0.0,
+                        "policy": policy_metrics,
+                        "equal_weight_benchmark": benchmark_metrics,
+                        "display": _formatted_progress_metrics(
+                            policy_metrics,
+                            benchmark_metrics,
+                            config.training.risk_metric,
                         ),
-                        key=lambda item: item["epoch"],
+                        "beat_basket": beat_basket,
+                        "new_high_risk": new_high_risk,
+                        "new_best_value_risk": new_best_value_risk,
+                        "policy_value_risk": value_risk,
+                        "threshold_percent": current_threshold,
+                    }
+                    append_event(run_dir, progress)
+                    row = _training_table_row(
+                        seed=seed,
+                        epoch=epoch,
+                        epochs=config.training.epochs,
+                        validation_year=validation_year,
+                        policy_metrics=policy_metrics,
+                        benchmark_metrics=benchmark_metrics,
+                        beat_basket=beat_basket,
+                        new_high_risk=new_high_risk,
+                        new_best_value_risk=new_best_value_risk,
+                        risk_metric=config.training.risk_metric,
                     )
-                    last_payload = _load_checkpoint(
-                        run_dir / str(record["path"])
+                    print(row, flush=True)
+                    if next_threshold != current_threshold:
+                        threshold_event = {
+                            "event": "threshold_changed",
+                            "seed": seed,
+                            "epoch": epoch,
+                            "previous_threshold_percent": current_threshold,
+                            "threshold_percent": next_threshold,
+                            "reason": threshold_reason,
+                            f"policy_{config.training.risk_metric}": policy_risk,
+                            f"basket_{config.training.risk_metric}": basket_risk,
+                            "epochs_since_high": threshold_epochs_since_high,
+                            "display": {
+                                "previous_threshold_percent": (
+                                    f"{current_threshold:.3f}"
+                                ),
+                                "threshold_percent": f"{next_threshold:.3f}",
+                            },
+                        }
+                        append_event(run_dir, threshold_event)
+                        print(
+                            f"threshold: seed={seed} epoch={epoch} "
+                            f"threshold_percent={current_threshold:.3f}->"
+                            f"{next_threshold:.3f} reason={threshold_reason}",
+                            flush=True,
+                        )
+                        current_threshold = next_threshold
+                        threshold_training = relabel_training_decisions(
+                            training,
+                            panel,
+                            pseudo,
+                            horizon_sessions=config.strategy.horizon_sessions,
+                            threshold_percent=current_threshold,
+                        )
+                        strict_train = threshold_training[:split_at]
+                        calibration = threshold_training[calibration_start:]
+                if best_record is None:
+                    raise ArtifactError(
+                        f"seed {seed} has no checkpoint: no finite development "
+                        f"policy value * {config.training.risk_metric} score"
                     )
-                    last_bce = float(
-                        manifest.metrics.get("seed_metrics", {})
-                        .get(str(seed), {})
-                        .get("final_probability_bce", 0.0)
-                    )
-                    last_loss = LossBreakdown(
-                        loss=torch.tensor(0.0),
-                        policy_gradient=torch.tensor(0.0),
-                        probability_bce=torch.tensor(last_bce),
-                        l2=torch.tensor(0.0),
-                        grad_norm=0.0,
-                        baseline=float(last_payload["baseline"]),
-                        actions=(),
-                        advantages=torch.empty(0),
-                    )
+                selected_training = dict(best_record.get("training_metrics", {}))
                 seed_metrics[str(seed)] = {
-                    "final_loss": float(last_loss.loss),
-                    "final_probability_bce": float(last_loss.probability_bce),
-                    "final_policy_gradient": float(last_loss.policy_gradient),
+                    "selected_epoch": int(best_record["epoch"]),
+                    "final_loss": float(selected_training.get(
+                        "loss", 0.0
+                    )),
+                    "final_probability_bce": float(selected_training.get(
+                        "probability_bce",
+                        best_record["calibration"]["probability_bce"],
+                    )),
+                    "final_policy_gradient": float(selected_training.get(
+                        "policy_gradient", 0.0
+                    )),
                     "training_decisions": len(strict_train),
+                    "calibration": best_record["calibration"],
                 }
                 if seed == config.training.seed:
-                    primary_loss = last_loss
+                    primary_loss = seed_metrics[str(seed)]
             manifest.split = {
                 "mode": config.training.split_mode,
                 "validation_year": validation_year,
@@ -532,15 +970,17 @@ def train_run(
                     ),
                 },
                 "final_loss": (
-                    float(primary_loss.loss) if primary_loss is not None else 0.0
+                    float(primary_loss["final_loss"])
+                    if primary_loss is not None
+                    else 0.0
                 ),
                 "final_probability_bce": (
-                    float(primary_loss.probability_bce)
+                    float(primary_loss["final_probability_bce"])
                     if primary_loss is not None
                     else 0.0
                 ),
                 "final_policy_gradient": (
-                    float(primary_loss.policy_gradient)
+                    float(primary_loss["final_policy_gradient"])
                     if primary_loss is not None
                     else 0.0
                 ),
@@ -610,12 +1050,16 @@ def load_trainer_checkpoint(
             number_stocks=config.strategy.number_stocks,
             seed=selected_seed,
             deterministic=config.training.deterministic,
-            device="cpu",
+            device="cpu" if config.training.device == "cpu" else "auto",
             initial_account_value=config.costs.initial_account_value,
             commission_bps=config.costs.commission_bps,
             slippage_bps=config.costs.slippage_bps,
             impact_bps=config.costs.impact_bps,
             convolution_mode=config.training.convolution_mode,
+            risk_metric=config.training.risk_metric,
+            risk_adjusted_objective_weight=(
+                config.training.risk_adjusted_objective_weight
+            ),
         ),
     )
     primary_records = [
@@ -625,7 +1069,11 @@ def load_trainer_checkpoint(
     ]
     if not primary_records:
         raise ArtifactError(f"run has no checkpoint for seed {selected_seed}")
-    checkpoint_record = max(primary_records, key=lambda item: int(item["epoch"]))
+    selected_records = [item for item in primary_records if item.get("selected")]
+    checkpoint_record = max(
+        selected_records or primary_records,
+        key=lambda item: int(item["epoch"]),
+    )
     checkpoint_path = Path(run_dir) / str(checkpoint_record["path"])
     if file_sha256(checkpoint_path) != checkpoint_record["sha256"]:
         raise ArtifactError("checkpoint hash mismatch")
@@ -635,5 +1083,5 @@ def load_trainer_checkpoint(
     ).hexdigest()
     if payload.get("config_hash") != config_hash:
         raise ArtifactError("checkpoint config hash mismatch")
-    trainer.load_checkpoint(payload)
+    trainer.load_checkpoint(payload, inference_only=True)
     return trainer, payload

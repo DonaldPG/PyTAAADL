@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import timedelta
 
 import numpy as np
 
@@ -47,6 +48,36 @@ def _repeat_excluded_panel(panel):
     first = month_indexes[1]
     matrix[first : first + 6, panel.symbols.index("AAPL")] = matrix[first - 1, panel.symbols.index("AAPL")]
     return replace(panel, adjusted_close=matrix), decision
+
+
+def test_repeat_counts_match_scalar_reference_with_cutoffs(synthetic_panel) -> None:
+    repeated_panel, _ = _repeat_excluded_panel(synthetic_panel)
+    for panel in (synthetic_panel, repeated_panel):
+        for cutoff in (
+            panel.dates[0] - timedelta(days=1), panel.dates[0],
+            panel.dates[300], panel.dates[-1], None,
+        ):
+            _check_repeat_counts_against_reference(panel, cutoff)
+
+
+def _check_repeat_counts_against_reference(panel, cutoff) -> None:
+    counts = {}
+    for column, symbol in enumerate(panel.symbols):
+        for index in range(1, len(panel.dates)):
+            if cutoff is not None and panel.dates[index] > cutoff:
+                break
+            previous = panel.adjusted_close[index - 1, column]
+            current = panel.adjusted_close[index, column]
+            if (
+                np.isfinite(previous) and np.isfinite(current)
+                and previous > 0 and current > 0
+                and np.isclose(current / previous - 1.0, 0.0, atol=1e-12, rtol=0.0)
+            ):
+                date = panel.dates[index]
+                key = (date.year, date.month, symbol)
+                counts[key] = counts.get(key, 0) + 1
+    expected = {key: count for key, count in counts.items() if count > 5}
+    assert panel.repeated_price_month_exclusions(through_date=cutoff) == expected
 
 
 def test_six_repeat_sessions_exclude_stock_from_decision_and_labels(
