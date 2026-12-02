@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+import csv
+import io
 import json
 from pathlib import Path
 import textwrap
-from typing import Any, Mapping, TypedDict
+from typing import Any, Mapping, Sequence, TypedDict
 
 import numpy as np
 
-from .artifacts import atomic_write_json
+from .artifacts import atomic_write_bytes, atomic_write_json
 from .baselines import no_trade
 from .config import ExperimentConfig, config_dict
 from .data import MarketDataError, MarketPanel
@@ -306,6 +308,9 @@ class RiskMetrics(TypedDict):
     average_drawdown: float
 
 
+REPORT_YEARS = (20, 15, 10, 5, 3, 2, 1)
+
+
 def _risk_metrics(values: np.ndarray) -> RiskMetrics:
     returns = values[1:] / values[:-1] - 1.0
     if not returns.size:
@@ -321,6 +326,15 @@ def _risk_metrics(values: np.ndarray) -> RiskMetrics:
         "sortino": float(mean / deviation * np.sqrt(252.0)) if deviation else 0.0,
         "average_drawdown": float(drawdown.mean()),
     }
+
+
+def _period_metrics(values: np.ndarray, years: int) -> tuple[float | None, float | None, float | None]:
+    periods = years * 252
+    if len(values) <= periods:
+        return None, None, None
+    metrics = _risk_metrics(values[-periods - 1:])
+    annual = (1.0 + metrics["profit"]) ** (1.0 / years) - 1.0
+    return metrics["sharpe"], annual, metrics["average_drawdown"]
 
 
 def _fractional_value(cash: float, shares: dict[str, float], prices: dict[str, float]) -> float:
@@ -367,10 +381,25 @@ def _rebalance_fractional_bh(
     return 0.0, {symbol: allocation / prices[symbol] for symbol in symbols}
 
 
+def format_full_history_summary(label: str, seed: int, epoch: int, report: Mapping[str, Any]) -> str:
+    traded = report["traded"]
+    bh = report["bh"]
+    traded_sharpe = "-" if traded["sharpe"] is None else f"{traded['sharpe']:.3f}"
+    bh_sharpe = "-" if bh["sharpe"] is None else f"{bh['sharpe']:.3f}"
+    score = report["beat_bh_percent"]
+    beat_bh = f"{score:.1f}%" if score is not None else "unavailable"
+    return (
+        f"{label}: seed={seed} epoch={epoch} "
+        f"traded={int(float(traded['final_value'])):,} sharpe={traded_sharpe} "
+        f"BH={int(float(bh['final_value'])):,} sharpe={bh_sharpe} beat_BH={beat_bh}"
+    )
+
+
 def _plot(
     path: Path, dates: list[date], traded: np.ndarray, bh: np.ndarray,
     config: ExperimentConfig, run_id: str, seed: int, epoch: int, score: float | None,
     *, development: np.ndarray | None = None, development_epoch: int | None = None,
+    summary: tuple[str, str] | None = None, other_histories: Sequence[np.ndarray] = (),
 ) -> None:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -382,6 +411,9 @@ def _plot(
     scale = 10_000.0 / config.costs.initial_account_value
     plot_bh = bh * scale
     plot_traded = traded * scale
+    for history in other_histories:
+        ax.plot(plot_dates, history * scale, color="gray", linewidth=0.5, alpha=0.4,
+                label="_nolegend_")
     ax.plot(plot_dates, plot_bh, color="red", label="BH")
     ax.plot(
         plot_dates, plot_traded, color="black",
@@ -410,38 +442,26 @@ def _plot(
         0.01, 0.98, f"{note}; raw trade quotes; bounded observed holding-price fallback",
         transform=ax.transAxes, va="top", fontsize=8,
     )
-    plotted = [plot_traded, plot_bh]
+    plotted = [plot_traded, plot_bh, *(history * scale for history in other_histories)]
     if development is not None:
         plotted.append(development * scale)
     if min(values.min() for values in plotted) < 7000 or max(values.max() for values in plotted) > 1e10:
         ax.text(0.99, 0.02, "Values outside fixed axis are clipped",
                 transform=ax.transAxes, ha="right", fontsize=8)
     rows = []
-    for years in (20, 15, 10, 5, 3, 2, 1):
-        periods = years * 252
-        if len(traded) <= periods:
-            rows.append([f"{years}y"] + ["-"] * (9 if development is not None else 6))
-            continue
-        t = _risk_metrics(traded[-periods - 1 :])
-        b = _risk_metrics(bh[-periods - 1 :])
-        t_sharpe = f"{t['sharpe']:.2f}" if t["sharpe"] is not None else "-"
-        b_sharpe = f"{b['sharpe']:.2f}" if b["sharpe"] is not None else "-"
-        row = [
-            f"{years}y",
-            t_sharpe, f"{(1.0 + t['profit']) ** (1.0 / years) - 1.0:.1%}",
-            f"{t['average_drawdown']:.1%}",
-        ]
+    for years in REPORT_YEARS:
+        def display(values: np.ndarray) -> list[str]:
+            sharpe, annual, drawdown = _period_metrics(values, years)
+            return [
+                f"{sharpe:.2f}" if sharpe is not None else "-",
+                f"{annual:.1%}" if annual is not None else "-",
+                f"{drawdown:.1%}" if drawdown is not None else "-",
+            ]
+
+        row = [f"{years}y", *display(traded)]
         if development is not None:
-            d = _risk_metrics(development[-periods - 1 :])
-            row.extend([
-                f"{d['sharpe']:.2f}" if d["sharpe"] is not None else "-",
-                f"{(1.0 + d['profit']) ** (1.0 / years) - 1.0:.1%}",
-                f"{d['average_drawdown']:.1%}",
-            ])
-        row.extend([
-            b_sharpe, f"{(1.0 + b['profit']) ** (1.0 / years) - 1.0:.1%}",
-            f"{b['average_drawdown']:.1%}",
-        ])
+            row.extend(display(development))
+        row.extend(display(bh))
         rows.append(row)
     table_ax = fig.add_axes((0.08, 0.24, 0.84, 0.16))
     table_ax.axis("off")
@@ -461,8 +481,11 @@ def _plot(
     )
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
     params = json.dumps(config_dict(config), sort_keys=True, ensure_ascii=True)
-    fig.text(0.08, 0.20, f"Created (UTC): {created} | Parameters (JSON):", fontsize=7)
-    fig.text(0.08, 0.185, textwrap.fill(params, width=170), fontsize=5, va="top")
+    if summary is not None:
+        fig.text(0.08, 0.235, "full-history exploratory:\n" + "\n".join(summary),
+                 fontsize=8, va="top")
+    fig.text(0.08, 0.18, f"Created (UTC): {created} | Parameters (JSON):", fontsize=7)
+    fig.text(0.08, 0.165, textwrap.fill(params, width=170), fontsize=5, va="top")
     fig.savefig(path, dpi=150)
 
 
@@ -470,6 +493,7 @@ def combine_full_history_reports(
     run_dir: Path, calibration: dict[str, Any], development: dict[str, Any],
     config: ExperimentConfig, run_id: str, seed: int,
     calibration_epoch: int, development_epoch: int,
+    *, other_reports: Sequence[dict[str, Any]] = (),
 ) -> None:
     calibration_path = run_dir / calibration["data"]
     calibration_data = json.loads(calibration_path.read_text(encoding="utf-8"))
@@ -487,12 +511,26 @@ def combine_full_history_reports(
     bh = np.asarray(calibration_data["bh_values"], dtype=float)
     if values.shape != dev_values.shape or values.shape != bh.shape:
         raise MarketDataError("full-history comparison value shapes differ")
+    other_histories = []
+    for report in other_reports:
+        data = json.loads((run_dir / report["data"]).read_text(encoding="utf-8"))
+        history = np.asarray(data["traded_values"], dtype=float)
+        if (data["dates"] != calibration_data["dates"]
+                or data["bh_values"] != calibration_data["bh_values"]
+                or history.shape != values.shape):
+            raise MarketDataError("full-history comparison dates, BH values or value shapes differ")
+        other_histories.append(history)
     _plot(
         run_dir / calibration["plot"],
         [date.fromisoformat(item) for item in calibration_data["dates"]],
         values, bh, config, run_id, seed, calibration_epoch,
         calibration_data["beat_bh_percent"], development=dev_values,
         development_epoch=development_epoch,
+        summary=(
+            format_full_history_summary("best devel score", seed, development_epoch, development_data),
+            format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
+        ),
+        other_histories=other_histories,
     )
     calibration_data["development_comparison"] = {
         "epoch": development_epoch,
@@ -504,10 +542,58 @@ def combine_full_history_reports(
     atomic_write_json(calibration_path, calibration_data)
 
 
+def write_full_history_csv(
+    run_dir: Path, run_id: str, seed: int, reports: Sequence[dict[str, Any]],
+    calibration_epoch: int, development_epoch: int,
+) -> None:
+    fields = [
+        "datetime_utc", "run_id", "json_file", "seed", "epoch", "best_calibration",
+        "best_development", "final_value", "bh_final_value", "beat_bh_percent",
+    ]
+    fields.extend(
+        f"{portfolio}_{metric}_{years}y"
+        for years in REPORT_YEARS for portfolio in ("model", "bh")
+        for metric in ("sharpe", "annualized_gain", "average_drawdown")
+    )
+    path = run_dir / "full-history-epochs.csv"
+    existing: list[dict[str, Any]] = []
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != fields:
+                raise MarketDataError("full-history CSV schema does not match")
+            existing = [row for row in reader if int(row["seed"]) != seed]
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for report in reports:
+        data = json.loads((run_dir / report["data"]).read_text(encoding="utf-8"))
+        epoch = int(data["selected_epoch"])
+        row: dict[str, Any] = {
+            "datetime_utc": timestamp, "run_id": run_id, "json_file": report["data"],
+            "seed": seed, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
+            "best_development": epoch == development_epoch,
+            "final_value": data["traded"]["final_value"],
+            "bh_final_value": data["bh"]["final_value"], "beat_bh_percent": data["beat_bh_percent"],
+        }
+        for years in REPORT_YEARS:
+            for portfolio, key in (("model", "traded_values"), ("bh", "bh_values")):
+                for metric, value in zip(
+                    ("sharpe", "annualized_gain", "average_drawdown"),
+                    _period_metrics(np.asarray(data[key], dtype=float), years), strict=True,
+                ):
+                    row[f"{portfolio}_{metric}_{years}y"] = value
+        rows.append(row)
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(existing + rows)
+    atomic_write_bytes(path, output.getvalue().encode("utf-8"))
+
+
 def report_full_history(
     panel: MarketPanel, config: ExperimentConfig, trainer: ReinforceTrainer,
     run_dir: Path, run_id: str, seed: int, epoch: int,
-    *, prepared_inputs: _FullHistoryInputs | None = None,
+    *, prepared_inputs: _FullHistoryInputs | None = None, render_plot: bool = True,
 ) -> dict[str, Any]:
     inputs = prepared_inputs or prepare_full_history_inputs(panel, config)
     if (
@@ -653,10 +739,11 @@ def report_full_history(
         "price_preprocessing": preprocessing, "price_fallbacks": list(fallback_events.values()),
     }
     stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
-    _plot(
-        run_dir / f"{stem}.png", dates, traded_array, bh_array,
-        config, run_id, seed, epoch, score,
-    )
+    if render_plot:
+        _plot(
+            run_dir / f"{stem}.png", dates, traded_array, bh_array,
+            config, run_id, seed, epoch, score,
+        )
     atomic_write_json(run_dir / f"{stem}.json", result)
     return {
         "status": "completed", "plot": f"{stem}.png", "data": f"{stem}.json",

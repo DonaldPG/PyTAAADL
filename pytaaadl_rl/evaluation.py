@@ -344,6 +344,12 @@ def evaluate_run(
     if manifest.software_status != "completed":
         raise RuntimeError("evaluation requires a completed run")
     config = config_from_dict(manifest.resolved_config)
+    seed_metrics = manifest.metrics.get("seed_metrics", {})
+    primary_result = seed_metrics.get(str(config.training.seed), {})
+    if primary_result.get("status") == "skipped":
+        raise RuntimeError(
+            f"cannot evaluate primary seed: {primary_result['reason']}"
+        )
     if include_holdout:
         if not config.artifacts.holdout_approved:
             raise ValueError("holdout evaluation requires holdout_approved=true")
@@ -374,6 +380,8 @@ def evaluate_run(
     primary_metrics: dict[str, Any] | None = None
     primary_payload: dict[str, Any] | None = None
     for seed in dict.fromkeys(config.training.seeds):
+        if seed_metrics.get(str(seed), {}).get("status") == "skipped":
+            continue
         trainer, payload = load_trainer_checkpoint(
             run_dir, manifest, seed=seed
         )

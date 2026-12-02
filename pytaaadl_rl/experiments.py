@@ -43,7 +43,7 @@ from .training import (
 )
 
 SORTINO_SCORE_METHOD = "value_times_signed_sqrt_sortino_v1"
-CHECKPOINT_POLICY = "development_or_calibration_high_v1"
+CHECKPOINT_POLICY = "all_epochs_v1"
 
 
 def complete_years(panel: MarketPanel) -> tuple[int, ...]:
@@ -595,7 +595,8 @@ def train_run(
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
             from .environment import AccountingError
             from .full_history import (
-                combine_full_history_reports, prepare_full_history_inputs, report_full_history,
+                combine_full_history_reports, format_full_history_summary,
+                prepare_full_history_inputs, report_full_history, write_full_history_csv,
             )
 
             print(
@@ -648,6 +649,9 @@ def train_run(
                     for item in manifest.checkpoints
                     if int(item.get("seed", config.training.seed)) == seed
                 ]
+                epochs = sorted(int(item["epoch"]) for item in seed_records)
+                if epochs and epochs != list(range(1, epochs[-1] + 1)):
+                    raise ArtifactError(f"seed {seed} is missing or has duplicate epoch checkpoints")
                 best_record = next(
                     (item for item in reversed(seed_records) if item.get("selected")),
                     None,
@@ -809,78 +813,73 @@ def train_run(
                         epochs_since_high=threshold_epochs_since_high,
                         config=config,
                     )
-                    if new_best_value_risk or selected:
-                        checkpoint = trainer.checkpoint()
-                        checkpoint.update(
-                            {
-                                "epoch": epoch,
-                                "seed": seed,
-                                "config_hash": config_hash,
-                                "python_rng_state": random.getstate(),
-                                "numpy_rng_state": np.random.get_state(),
-                                "torch_rng_state": torch.get_rng_state(),
-                                "cuda_rng_states": (
-                                    torch.cuda.get_rng_state_all()
-                                    if torch.cuda.is_available()
-                                    else []
-                                ),
-                                "scheduler_state_dict": None,
-                                "run_id": manifest.run_id,
-                                "threshold_percent": current_threshold,
-                            }
-                        )
-                        checkpoint_name = f"seed-{seed}-epoch-{epoch:05d}.pt"
-                        atomic_torch_save(
-                            checkpoint, run_dir / "checkpoints" / checkpoint_name
-                        )
-                        checkpoint_hash = file_sha256(
-                            run_dir / "checkpoints" / checkpoint_name
-                        )
-                        checkpoint_record = {
-                            "path": f"checkpoints/{checkpoint_name}",
+                    checkpoint = trainer.checkpoint()
+                    checkpoint.update(
+                        {
                             "epoch": epoch,
                             "seed": seed,
-                            "sha256": checkpoint_hash,
-                            "selected": selected,
-                            "checkpoint_policy": CHECKPOINT_POLICY,
-                            "calibration": calibration_metrics,
-                            "training_metrics": {
-                                "loss": float(last_loss.loss),
-                                "probability_bce": float(last_loss.probability_bce),
-                                "policy_gradient": float(last_loss.policy_gradient),
-                                "grad_norm": last_loss.grad_norm,
-                            },
-                            "policy_value_risk": value_risk,
-                            "policy_value_risk_method": (
-                                SORTINO_SCORE_METHOD
-                                if config.training.risk_metric == "sortino"
-                                else "value_times_sharpe"
+                            "config_hash": config_hash,
+                            "python_rng_state": random.getstate(),
+                            "numpy_rng_state": np.random.get_state(),
+                            "torch_rng_state": torch.get_rng_state(),
+                            "cuda_rng_states": (
+                                torch.cuda.get_rng_state_all()
+                                if torch.cuda.is_available()
+                                else []
                             ),
+                            "scheduler_state_dict": None,
+                            "run_id": manifest.run_id,
                             "threshold_percent": current_threshold,
-                            "next_threshold_percent": next_threshold,
-                            "best_policy_risk": best_policy_risk,
-                            "threshold_epochs_since_high": threshold_epochs_since_high,
                         }
-                        if selected:
-                            for record in seed_records:
-                                record["selected"] = False
-                            best_score = calibration_score
-                            best_record = checkpoint_record
-                        if new_best_value_risk:
-                            best_value_risk = value_risk
-                            best_development_record = checkpoint_record
-                        manifest.checkpoints.append(checkpoint_record)
-                        seed_records.append(checkpoint_record)
-                        save_manifest(run_dir, manifest)
-                        append_event(
-                            run_dir,
-                            {
-                                "event": "checkpoint_saved",
-                                "epoch": epoch,
-                                "seed": seed,
-                                "selected": selected,
-                            },
-                        )
+                    )
+                    checkpoint_name = f"seed-{seed}-epoch-{epoch:05d}.pt"
+                    atomic_torch_save(checkpoint, run_dir / "checkpoints" / checkpoint_name)
+                    checkpoint_hash = file_sha256(run_dir / "checkpoints" / checkpoint_name)
+                    checkpoint_record = {
+                        "path": f"checkpoints/{checkpoint_name}",
+                        "epoch": epoch,
+                        "seed": seed,
+                        "sha256": checkpoint_hash,
+                        "selected": selected,
+                        "checkpoint_policy": CHECKPOINT_POLICY,
+                        "calibration": calibration_metrics,
+                        "training_metrics": {
+                            "loss": float(last_loss.loss),
+                            "probability_bce": float(last_loss.probability_bce),
+                            "policy_gradient": float(last_loss.policy_gradient),
+                            "grad_norm": last_loss.grad_norm,
+                        },
+                        "policy_value_risk": value_risk,
+                        "policy_value_risk_method": (
+                            SORTINO_SCORE_METHOD
+                            if config.training.risk_metric == "sortino"
+                            else "value_times_sharpe"
+                        ),
+                        "threshold_percent": current_threshold,
+                        "next_threshold_percent": next_threshold,
+                        "best_policy_risk": best_policy_risk,
+                        "threshold_epochs_since_high": threshold_epochs_since_high,
+                    }
+                    if selected:
+                        for record in seed_records:
+                            record["selected"] = False
+                        best_score = calibration_score
+                        best_record = checkpoint_record
+                    if new_best_value_risk:
+                        best_value_risk = value_risk
+                        best_development_record = checkpoint_record
+                    manifest.checkpoints.append(checkpoint_record)
+                    seed_records.append(checkpoint_record)
+                    save_manifest(run_dir, manifest)
+                    append_event(
+                        run_dir,
+                        {
+                            "event": "checkpoint_saved",
+                            "epoch": epoch,
+                            "seed": seed,
+                            "selected": selected,
+                        },
+                    )
                     append_event(
                         run_dir,
                         {
@@ -965,9 +964,11 @@ def train_run(
                         strict_train = threshold_training[:split_at]
                         calibration = threshold_training[calibration_start:]
                 if best_record is None:
-                    raise ArtifactError(
-                        f"seed {seed} has no checkpoint with a finite calibration score"
-                    )
+                    reason = f"seed {seed} has no checkpoint with a finite calibration score"
+                    seed_metrics[str(seed)] = {"status": "skipped", "reason": reason}
+                    append_event(run_dir, {"event": "seed_skipped", "seed": seed, "reason": reason})
+                    print(f"train: skipping {reason}", file=sys.stderr, flush=True)
+                    continue
                 selected_training = dict(best_record.get("training_metrics", {}))
                 seed_metrics[str(seed)] = {
                     "selected_epoch": int(best_record["epoch"]),
@@ -992,40 +993,43 @@ def train_run(
                 development_history: dict[str, Any] | None = None
                 shared_inputs = None
                 try:
-                    selected_path = run_dir / str(best_record["path"])
-                    if file_sha256(selected_path) != best_record["sha256"]:
-                        raise ArtifactError("selected checkpoint hash mismatch")
-                    trainer.load_checkpoint(_load_checkpoint(selected_path), inference_only=True)
-                    shared_inputs = prepare_full_history_inputs(panel, config)
-                    history = report_full_history(
-                        panel, config, trainer, run_dir, manifest.run_id,
-                        seed, int(best_record["epoch"]), prepared_inputs=shared_inputs,
-                    )
-                    if history["status"] == "completed":
-                        if best_development_record is None:
-                            raise MarketDataError(
-                                f"seed {seed} has no checkpoint with a finite development score"
-                            )
-                        development_epoch = int(best_development_record["epoch"])
-                        if development_epoch == int(best_record["epoch"]):
-                            development_history = history
-                        else:
-                            development_path = run_dir / str(best_development_record["path"])
-                            if file_sha256(development_path) != best_development_record["sha256"]:
-                                raise ArtifactError("development checkpoint hash mismatch")
-                            trainer.load_checkpoint(_load_checkpoint(development_path), inference_only=True)
-                            development_history = report_full_history(
-                                panel, config, trainer, run_dir, manifest.run_id,
-                                seed, development_epoch, prepared_inputs=shared_inputs,
-                            )
-                        if development_history["status"] != "completed":
-                            raise MarketDataError(
-                                f"development full-history report unavailable: {development_history['reason']}"
-                            )
-                        combine_full_history_reports(
-                            run_dir, history, development_history, config, manifest.run_id,
-                            seed, int(best_record["epoch"]), development_epoch,
+                    if best_development_record is None:
+                        raise MarketDataError(
+                            f"seed {seed} has no checkpoint with a finite development score"
                         )
+                    shared_inputs = prepare_full_history_inputs(panel, config)
+                    reports = {}
+                    for record in sorted(seed_records, key=lambda item: int(item["epoch"])):
+                        epoch = int(record["epoch"])
+                        checkpoint_path = run_dir / str(record["path"])
+                        if file_sha256(checkpoint_path) != record["sha256"]:
+                            raise ArtifactError(f"checkpoint hash mismatch for seed {seed} epoch {epoch}")
+                        trainer.load_checkpoint(_load_checkpoint(checkpoint_path), inference_only=True)
+                        report = report_full_history(
+                            panel, config, trainer, run_dir, manifest.run_id,
+                            seed, epoch, prepared_inputs=shared_inputs, render_plot=False,
+                        )
+                        if report["status"] != "completed":
+                            raise MarketDataError(
+                                f"full-history report unavailable for epoch {epoch}: {report['reason']}"
+                            )
+                        reports[epoch] = report
+                    calibration_epoch = int(best_record["epoch"])
+                    development_epoch = int(best_development_record["epoch"])
+                    history = reports[calibration_epoch]
+                    development_history = reports[development_epoch]
+                    combine_full_history_reports(
+                        run_dir, history, development_history, config, manifest.run_id,
+                        seed, calibration_epoch, development_epoch,
+                        other_reports=[
+                            report for epoch, report in reports.items()
+                            if epoch not in {calibration_epoch, development_epoch}
+                        ],
+                    )
+                    write_full_history_csv(
+                        run_dir, manifest.run_id, seed, list(reports.values()),
+                        calibration_epoch, development_epoch,
+                    )
                 except (AccountingError, MarketDataError, OSError) as exc:
                     history = {"status": "unavailable", "reason": str(exc)}
                 finally:
@@ -1039,15 +1043,9 @@ def train_run(
                         ("best devel score", best_development_record, development_history),
                         ("best cali score", best_record, history),
                     ):
-                        score = report["beat_bh_percent"]
                         print(
-                            f"full-history exploratory: {label}: seed={seed} "
-                            f"epoch={record['epoch']} "
-                            f"traded={_format_account_value(report['traded']['final_value'])} "
-                            f"sharpe={_format_optional_float(report['traded']['sharpe'])} "
-                            f"BH={_format_account_value(report['bh']['final_value'])} "
-                            f"sharpe={_format_optional_float(report['bh']['sharpe'])} "
-                            f"beat_BH={f'{score:.1f}%' if score is not None else 'unavailable'}",
+                            "full-history exploratory: "
+                            + format_full_history_summary(label, seed, int(record["epoch"]), report),
                             flush=True,
                         )
                 else:
@@ -1079,30 +1077,30 @@ def train_run(
                 ),
                 "embargo_sessions": config.strategy.horizon_sessions,
             }
+            final_losses = [
+                item["final_loss"] for item in seed_metrics.values()
+                if "final_loss" in item
+            ]
             manifest.metrics = {
                 "seed_metrics": seed_metrics,
                 "aggregate": {
-                    "mean_final_loss": float(
-                        np.mean([item["final_loss"] for item in seed_metrics.values()])
-                    ),
-                    "median_final_loss": float(
-                        np.median([item["final_loss"] for item in seed_metrics.values()])
-                    ),
+                    "mean_final_loss": float(np.mean(final_losses)) if final_losses else None,
+                    "median_final_loss": float(np.median(final_losses)) if final_losses else None,
                 },
                 "final_loss": (
                     float(primary_loss["final_loss"])
                     if primary_loss is not None
-                    else 0.0
+                    else None
                 ),
                 "final_probability_bce": (
                     float(primary_loss["final_probability_bce"])
                     if primary_loss is not None
-                    else 0.0
+                    else None
                 ),
                 "final_policy_gradient": (
                     float(primary_loss["final_policy_gradient"])
                     if primary_loss is not None
-                    else 0.0
+                    else None
                 ),
                 "training_decisions": len(strict_train),
             }
@@ -1156,6 +1154,9 @@ def load_trainer_checkpoint(
         raise ArtifactError("run has no checkpoints")
     config = config_from_dict(manifest.resolved_config)
     selected_seed = config.training.seed if seed is None else seed
+    seed_result = manifest.metrics.get("seed_metrics", {}).get(str(selected_seed), {})
+    if seed_result.get("status") == "skipped":
+        raise ArtifactError(seed_result["reason"])
     trainer = ReinforceTrainer(
         StockSelectionPolicy(config.training.convolution_mode),
         TrainingConfig(

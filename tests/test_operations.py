@@ -14,6 +14,7 @@ import torch
 from pytaaadl_rl.artifacts import (
     RunManifest,
     file_sha256,
+    load_manifest,
     new_run,
     run_lock,
     save_manifest,
@@ -542,15 +543,20 @@ def test_calibration_sortino_score_compresses_risk_but_sharpe_is_unchanged() -> 
 
 
 @pytest.mark.parametrize("risk_metric", ["sortino", "sharpe"])
-@pytest.mark.parametrize("mode", ["normal", "resume", "legacy", "undefined_calibration", "undefined_development"])
-def test_training_saves_calibration_or_development_highs(
+@pytest.mark.parametrize("mode", [
+    "normal", "resume", "legacy", "missing_epoch", "undefined_calibration",
+    "mixed_calibration", "mixed_resume", "undefined_development", "unavailable_report",
+])
+def test_training_saves_every_epoch_and_selects_calibration_and_development_highs(
     tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
 ) -> None:
     config = _config(tmp_path)
     config = replace(
         config,
         training=replace(
-            config.training, device="cpu", seeds=(0,), seed=0, epochs=6,
+            config.training, device="cpu",
+            seeds=(0, 1) if mode in {"mixed_calibration", "mixed_resume"} else (0,),
+            seed=0, epochs=6,
             withheld_stock_fraction=0.0, risk_metric=risk_metric,
         ),
     )
@@ -587,7 +593,10 @@ def test_training_saves_calibration_or_development_highs(
 
     shared = []
 
-    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch, *, prepared_inputs):
+    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch, *, prepared_inputs, render_plot):
+        assert not render_plot
+        if mode == "unavailable_report" and epoch == 4:
+            return {"status": "unavailable", "reason": "missing prices"}
         shared.append(prepared_inputs)
         manifest = json.loads((run_dir / "manifest.json").read_text())
         record = next(
@@ -608,19 +617,31 @@ def test_training_saves_calibration_or_development_highs(
     monkeypatch.setattr(full_history, "report_full_history", report)
     monkeypatch.setattr(
         full_history, "combine_full_history_reports",
-        lambda _run_dir, calibration, development, _config, _run_id, seed, cal_epoch, dev_epoch:
-        combined.append((calibration["data"], development["data"], seed, cal_epoch, dev_epoch)),
+        lambda _run_dir, calibration, development, _config, _run_id, seed, cal_epoch, dev_epoch, *, other_reports:
+        combined.append((calibration["data"], development["data"], seed, cal_epoch, dev_epoch,
+                         [item["data"] for item in other_reports])),
+    )
+    csv_reports = []
+    monkeypatch.setattr(
+        full_history, "write_full_history_csv",
+        lambda _dir, _run, seed, reports, cal, dev:
+        csv_reports.append((seed, [item["data"] for item in reports], cal, dev)),
     )
     calibration_scores = iter(
-        [1, 2, 100, 100, 100, 1, 1] if mode in {"resume", "legacy"}
-        else [1, 2, 100, 100, 100, 1]
+        [1, 2, 100, 100, 100, 1, 1] if mode in {"resume", "legacy", "missing_epoch"}
+        else [1, 2, 100, 100, 100, 1] * (
+            3 if mode == "mixed_resume" else 2 if mode == "mixed_calibration" else 1
+        )
     )
-    def calibration(*args, **kwargs):
+    def calibration(trainer, *args, **kwargs):
         score = next(calibration_scores)
+        undefined = mode == "undefined_calibration" or (
+            mode in {"mixed_calibration", "mixed_resume"} and trainer.config.seed == 0
+        )
         return {
             "terminal_account_value": float(score),
-            "sortino_ratio": None if mode == "undefined_calibration" else 1.0,
-            "sharpe_ratio": None if mode == "undefined_calibration" else 1.0,
+            "sortino_ratio": None if undefined else 1.0,
+            "sharpe_ratio": None if undefined else 1.0,
             "portfolio_return": 0.0, "probability_bce": 1.0,
             "selection_coverage": 1.0,
         }
@@ -633,10 +654,14 @@ def test_training_saves_calibration_or_development_highs(
         (100.0, None), (110.0, 1.0), (100.0, 1.0),
         (120.0, 1.0), (999.0, None), (130.0, 1.0),
     ]
-    if mode in {"resume", "legacy"}:
+    if mode in {"resume", "legacy", "missing_epoch"}:
         values = values[:3] + [None] + values[3:]
     elif mode == "undefined_development":
         values = [(100.0, None)] * 6
+    elif mode == "mixed_calibration":
+        values *= 2
+    elif mode == "mixed_resume":
+        values = values + values[:3] + [None] + values[3:]
     values_and_risks = iter(values)
     def backtest(*args):
         result = next(values_and_risks)
@@ -651,15 +676,38 @@ def test_training_saves_calibration_or_development_highs(
     monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
     monkeypatch.setattr(evaluation, "progress_policy_backtest", backtest)
 
-    if mode == "undefined_calibration":
-        with pytest.raises(experiments.ArtifactError, match="no checkpoint with a finite calibration score"):
-            experiments.train_run(config)
-        run_dir = next(config.artifacts.root.iterdir())
+    if mode in {"undefined_calibration", "mixed_calibration", "mixed_resume"}:
+        if mode == "mixed_resume":
+            with pytest.raises(KeyboardInterrupt):
+                experiments.train_run(config)
+            run_dir = next(config.artifacts.root.iterdir())
+            output = experiments.train_run(config, resume=run_dir.name)
+        else:
+            output = experiments.train_run(config)
+        run_dir = Path(output["artifact_dir"])
         manifest = json.loads((run_dir / "manifest.json").read_text())
-        assert [item["epoch"] for item in manifest["checkpoints"]] == [2, 4, 6]
-        assert not any(item["selected"] for item in manifest["checkpoints"])
+        first_records = [item for item in manifest["checkpoints"] if item["seed"] == 0]
+        assert [item["epoch"] for item in first_records] == list(range(1, 7))
+        assert not any(item["selected"] for item in first_records)
+        assert manifest["software_status"] == "completed"
+        skipped = output["metrics"]["seed_metrics"]["0"]
+        assert skipped["status"] == "skipped"
+        assert "no checkpoint with a finite calibration score" in skipped["reason"]
+        assert output["metrics"]["final_loss"] is None
+        events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+        assert any(item["event"] == "seed_skipped" and item["seed"] == 0 for item in events)
+        assert "no checkpoint with a finite calibration score" in capsys.readouterr().err
+        loaded_manifest = load_manifest(run_dir)
+        with pytest.raises(experiments.ArtifactError, match="no checkpoint with a finite calibration score"):
+            experiments.load_trainer_checkpoint(run_dir, loaded_manifest, seed=0)
+        if mode in {"mixed_calibration", "mixed_resume"}:
+            assert output["metrics"]["seed_metrics"]["1"]["selected_epoch"] == 3
+            assert output["metrics"]["aggregate"]["mean_final_loss"] == 1.0
+            assert [item["epoch"] for item in manifest["checkpoints"] if item["seed"] == 1] == list(range(1, 7))
+        else:
+            assert output["metrics"]["aggregate"]["mean_final_loss"] is None
         return
-    if mode in {"resume", "legacy"}:
+    if mode in {"resume", "legacy", "missing_epoch"}:
         with pytest.raises(KeyboardInterrupt):
             experiments.train_run(config)
         run_dir = next(config.artifacts.root.iterdir())
@@ -673,13 +721,28 @@ def test_training_saves_calibration_or_development_highs(
                 experiments.train_run(config, resume=run_dir.name)
             assert json.loads(manifest_path.read_text())["software_status"] == "running"
             return
+        if mode == "missing_epoch":
+            manifest_path = run_dir / "manifest.json"
+            interrupted_manifest = json.loads(manifest_path.read_text())
+            interrupted_manifest["checkpoints"] = [
+                record for record in interrupted_manifest["checkpoints"] if record["epoch"] != 2
+            ]
+            manifest_path.write_text(json.dumps(interrupted_manifest))
+            with pytest.raises(experiments.ArtifactError, match="missing or has duplicate"):
+                experiments.train_run(config, resume=run_dir.name)
+            return
         output = experiments.train_run(config, resume=run_dir.name)
     else:
         output = experiments.train_run(config)
     run_dir = Path(output["artifact_dir"])
     manifest = json.loads((run_dir / "manifest.json").read_text())
+    if mode == "unavailable_report":
+        assert reported == [1, 2, 3]
+        assert not combined and not csv_reports
+        assert "epoch 4: missing prices" in output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
+        return
     if mode == "undefined_development":
-        assert [item["epoch"] for item in manifest["checkpoints"]] == [1, 2, 3]
+        assert [item["epoch"] for item in manifest["checkpoints"]] == list(range(1, 7))
         assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
         assert "no checkpoint with a finite development score" in (
             output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
@@ -692,19 +755,20 @@ def test_training_saves_calibration_or_development_highs(
     assert [item["new_best_calibration"] for item in progress] == [
         True, True, True, False, False, False,
     ]
-    expected_epochs = [1, 2, 3, 4, 6]
+    expected_epochs = list(range(1, 7))
     assert [item["epoch"] for item in manifest["checkpoints"]] == expected_epochs
     assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == [
-        None, 110.0, 100.0, 120.0, 130.0,
+        None, 110.0, 100.0, 120.0, None, 130.0,
     ]
     assert [item["selected"] for item in manifest["checkpoints"]] == [
-        False, False, True, False, False,
+        False, False, True, False, False, False,
     ]
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
     assert output["metrics"]["seed_metrics"]["0"]["best_development_epoch"] == 6
-    assert reported == [3, 6]
-    assert shared[0] is shared[1]
-    assert combined == [("3.json", "6.json", 0, 3, 6)]
+    assert reported == expected_epochs
+    assert all(value is shared[0] for value in shared)
+    assert combined == [("3.json", "6.json", 0, 3, 6, ["1.json", "2.json", "4.json", "5.json"])]
+    assert csv_reports == [(0, [f"{epoch}.json" for epoch in expected_epochs], 3, 6)]
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
@@ -720,6 +784,45 @@ def test_training_saves_calibration_or_development_highs(
         "full-history exploratory: best cali score: seed=0 epoch=3 "
         "traded=1,827,885,654 sharpe=1.238 BH=3,240,255 sharpe=0.858 beat_BH=50.0%"
     ) in stdout
+
+
+@pytest.mark.parametrize("skipped_seed", [0, 1])
+def test_evaluation_handles_skipped_seed(tmp_path, synthetic_panel, monkeypatch, skipped_seed) -> None:
+    config = _config(tmp_path)
+    config = replace(config, training=replace(config.training, seed=0, seeds=(0, 1)))
+    run_dir, manifest = new_run(config, {})
+    manifest.software_status = "completed"
+    manifest.metrics = {
+        "seed_metrics": {
+            str(skipped_seed): {"status": "skipped", "reason": "no finite calibration score"}
+        }
+    }
+    manifest.split = {"validation_year": 2020, "locked_holdout": [2021, 2022]}
+    save_manifest(run_dir, manifest)
+    if skipped_seed == 0:
+        with pytest.raises(RuntimeError, match="cannot evaluate primary seed: no finite calibration score"):
+            evaluation.evaluate_run(config.artifacts.root, manifest.run_id)
+        return
+
+    mask = np.ones(len(synthetic_panel.dates), dtype=bool)
+    monkeypatch.setattr(evaluation, "_panel_from_config", lambda _config: synthetic_panel)
+    monkeypatch.setattr(evaluation, "_split_masks", lambda *args, **kwargs: (mask, mask, ~mask))
+    monkeypatch.setattr(
+        evaluation, "load_trainer_checkpoint",
+        lambda _dir, _manifest, *, seed: (None, {"epoch": 1}) if seed == 0
+        else pytest.fail("skipped seed was loaded"),
+    )
+    monkeypatch.setattr(
+        evaluation, "run_monthly_backtest",
+        lambda *args, **kwargs: [SimpleNamespace(status="ok")],
+    )
+    monkeypatch.setattr(
+        evaluation, "account_metrics",
+        lambda *args: {"terminal_account_value": 123.0},
+    )
+    output = evaluation.evaluate_run(config.artifacts.root, manifest.run_id)
+    assert list(output["per_seed"]) == ["0"]
+    assert output["aggregate"]["median_terminal_account_value"] == 123.0
 
 
 def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:

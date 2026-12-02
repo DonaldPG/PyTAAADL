@@ -285,11 +285,14 @@ explicitly unavailable. This fallback does not apply outside this report.
 
 The run directory contains `full-history-seed-<seed>-epoch-<epoch>.png`
 and a matching JSON file with daily values and monthly comparisons. The
-calibration-selected epoch's plot compares its history, the best
+calibration-selected epoch's single PNG compares its history, the best
 development-score checkpoint's history, and BH. Labels identify both epochs;
 if they are the same, their curves overlap. The companion JSON includes the
-development model's daily values and metrics. The development checkpoint also
-has its own report when it is different. For display
+development model's daily values and metrics. Every epoch also has its own
+JSON report, but no separate PNG. Other epoch histories appear as thin,
+unlabeled gray lines behind the two best histories.
+Below the table, the plot repeats the full-history summary printed for each
+checkpoint, using actual account values. For display
 only, the plot scales all three histories to start at $10,000; the simulation, JSON,
 and stdout retain the configured starting value and actual whole-share results.
 The plot uses fixed logarithmic limits of 7,000 to 10 billion, so normalized
@@ -299,6 +302,13 @@ Sharpe, and average drawdown, plus run, seed, epoch, JSON configuration, and
 creation time. A year is 252 sessions; annualized profit for both models and BH is
 `(ending value / starting value) ** (1 / years) - 1`. Periods without enough daily
 observations show `-`.
+After each seed, `full-history-epochs.csv` in the run directory contains one
+row per epoch, with UTC report time, run ID, report JSON filename, seed, epoch,
+best-model flags, final model and BH values, and overall `beat_bh_percent`.
+It also contains model and BH Sharpe, annualized gain, and average drawdown
+for each of the seven table periods. Gains and drawdowns are decimal fractions;
+unavailable period metrics are empty. Resuming replaces that seed's rows
+rather than duplicating them.
 The plot identifies retrospective repaired marks when enabled. JSON records
 the preprocessing policy, per-symbol repair counts, and individual observed
 fallback events (portfolio, purpose, valuation/source dates, symbol, price,
@@ -376,7 +386,7 @@ combined score. It does not claim these values are actual results or that the
 highest-scoring seed will perform best in another period.
 
 The development-year combined score and calibration score independently
-determine when a per-seed checkpoint is saved. Calibration ranks every epoch
+identify the two best per-seed checkpoints. Calibration ranks every epoch
 using the same formula calculated on the calibration slice, followed by
 portfolio return, risk ratio, lower probability error, and selection coverage
 as tie-breakers. The best calibration checkpoint is the default for evaluation
@@ -389,7 +399,7 @@ Compare the distribution across seeds rather than relying on one result: do most
 perform reasonably, how variable are the outcomes, and do they select similar
 stocks? Agreement across seeds measures sensitivity to random starting conditions
 on this shared split; it does not replace evaluation across different market
-periods. The development year affects checkpoint eligibility and is not an
+periods. The development year affects checkpoint ranking and is not an
 independent final test.
 
 The square root reduces the influence of a high Sortino but does **not** cap it.
@@ -414,8 +424,8 @@ slice. After every epoch, it records deterministic portfolio return, Sharpe,
 probability BCE, and selection coverage. The best calibration checkpoint is
 selected across all epochs for each seed and is used by evaluation and
 recommendation commands; the selected epoch can be earlier than the final
-epoch. A checkpoint is saved when either the development-year combined score
-or calibration ranking reaches a new high for that seed. An undefined or
+epoch. A checkpoint with weights and resume state is saved after every epoch.
+An undefined or
 non-finite score cannot establish a high for its own metric. The development
 validation year still influences adaptive training thresholds and checkpoint
 comparison; it is not an independent evaluation.
@@ -440,17 +450,20 @@ record retains the full-precision numeric fields and adds the human-readable
 values in a `display` object. `beat_basket` is marked when the selected policy
 risk metric is strictly above the basket, and `new_high_risk` is marked when
 the seed reaches a new development-year maximum. `new_best_value_risk` marks
-the epochs whose full-precision combined score is a strict new high and whose
-weights are saved. The table also shows `calibration_score` and marks
-`new_best_calibration`; a calibration-only high saves weights too. If no
-finite calibration score is achieved for a seed, training fails explicitly.
-Resume restarts from the latest saved high of either kind, so epochs since
-that checkpoint are repeated. Runs made before the dual-high checkpoint
-policy cannot be resumed under it: start a new run, because prior
-calibration-only highs may not have been saved. Sortino checkpoints created under the earlier raw-product scoring
-method cannot be resumed with the new method; start a new run instead.
-Checkpoints created before the development score was recorded also cannot be
-resumed under this policy.
+the epochs whose full-precision combined score is a strict new high.
+The table also shows `calibration_score` and marks
+`new_best_calibration`. If a seed has no finite calibration score, it is
+reported as skipped and training continues with the remaining seeds. Its
+checkpoints remain available for inspection but are not selected for inference.
+Aggregate training metrics exclude skipped seeds and are null if all seeds are
+skipped. Evaluation skips unscored non-primary seeds; if the primary seed is
+skipped, evaluation and recommendations cannot use that primary checkpoint.
+Resume restarts from the latest saved epoch. Older checkpoint policies cannot
+be resumed with all-epoch reporting: start a new run because missing epoch
+weights cannot be reconstructed. Missing or duplicate epoch records also
+prevent resuming. Saving every checkpoint and evaluating every epoch after
+each seed increases storage, report generation time, and the number of JSON
+files; full-history reports remain exploratory, including holdout dates.
 
 The REINFORCE loss also receives a log-compressed episode-level advantage bonus based on
 terminal account growth multiplied by the selected annualized risk metric.
