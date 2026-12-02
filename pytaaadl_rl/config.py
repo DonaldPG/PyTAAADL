@@ -54,6 +54,7 @@ class TrainingRuntimeConfig:
     batch_size: int = 16
     learning_rate: float = 0.0003
     probability_loss_weight: float = 1.0
+    relative_score_weight: float = 0.0
     l2_weight: float = 0.00001
     discount_factor: float = 0.99
     baseline_update_rate: float = 0.01
@@ -172,6 +173,8 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ConfigError(f"{section}.{name} must be an integer")
         return value
+    if isinstance(value, bool):
+        raise ConfigError(f"{section}.{name} must be numeric")
     try:
         result = float(value)
     except (TypeError, ValueError) as exc:
@@ -291,6 +294,7 @@ def validate_config(config: ExperimentConfig) -> None:
         value >= 0
         for value in (
             training.probability_loss_weight,
+            training.relative_score_weight,
             training.l2_weight,
         )
     ):

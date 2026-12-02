@@ -9,6 +9,7 @@ import json
 import math
 import random
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -205,20 +206,19 @@ def build_training_decisions(
                 for symbol in eligible_symbols
             ]
         )
-        if (
-            not np.isfinite(active_fills).all()
-            or not np.isfinite(active_endpoints).all()
-            or np.any(active_fills <= 0)
-            or np.any(active_endpoints <= 0)
-        ):
+        try:
+            horizon_gains = _validated_horizon_gains(
+                active_fills, active_endpoints, fill_date=panel.dates[fill_index]
+            )
+        except MarketDataError as exc:
+            warnings.warn(
+                f"skipping training decision: {exc}", RuntimeWarning, stacklevel=2
+            )
             continue
         labels = np.asarray(
-            (active_endpoints / active_fills - 1.0) >= threshold,
+            horizon_gains >= threshold,
             dtype=np.float32,
         )
-        if not np.isfinite(labels).all():
-            # The active endpoint is unavailable, so this month is incomplete.
-            continue
         next_fill = next_pair[1]
         fill_prices = {
             symbol: float(pseudo.prices[fill_index, column])
@@ -257,6 +257,7 @@ def build_training_decisions(
                 next_fill_prices=next_fill_prices,
                 segment=segment_lookup[fill_index],
                 reward_excluded_symbols=reward_excluded_symbols,
+                horizon_gains=torch.from_numpy(horizon_gains),
             )
         )
         metadata.append(
@@ -270,6 +271,36 @@ def build_training_decisions(
             }
         )
     return tuple(decisions), metadata
+
+
+def _validated_horizon_gains(
+    active_fills: np.ndarray,
+    active_endpoints: np.ndarray,
+    *,
+    fill_date: date,
+) -> np.ndarray:
+    if active_fills.shape != active_endpoints.shape:
+        raise MarketDataError(
+            f"active training prices have mismatched shapes at fill {fill_date}"
+        )
+    invalid = (
+        ~np.isfinite(active_fills)
+        | ~np.isfinite(active_endpoints)
+        | (active_fills <= 0)
+        | (active_endpoints <= 0)
+    )
+    if np.any(invalid):
+        positions = np.flatnonzero(invalid).tolist()
+        raise MarketDataError(
+            f"invalid active fill or endpoint price at fill {fill_date}; "
+            f"positions={positions}"
+        )
+    gains = active_endpoints / active_fills - 1.0
+    if not np.isfinite(gains).all():
+        raise MarketDataError(
+            f"invalid horizon gains at fill {fill_date}"
+        )
+    return gains
 
 
 def relabel_training_decisions(
@@ -304,16 +335,19 @@ def relabel_training_decisions(
         active_endpoints = np.asarray(
             [pseudo.prices[endpoint, position] for position in positions]
         )
+        horizon_gains = _validated_horizon_gains(
+            active_fills, active_endpoints, fill_date=decision.fill_date
+        )
         labels = np.asarray(
-            (active_endpoints / active_fills - 1.0) >= threshold,
+            horizon_gains >= threshold,
             dtype=np.float32,
         )
-        if not np.isfinite(labels).all():
-            raise MarketDataError(
-                f"training labels are invalid at fill {decision.fill_date}"
-            )
         relabeled.append(
-            replace(decision, labels=torch.from_numpy(labels))
+            replace(
+                decision,
+                labels=torch.from_numpy(labels),
+                horizon_gains=torch.from_numpy(horizon_gains),
+            )
         )
     return tuple(relabeled)
 
@@ -609,6 +643,7 @@ def train_run(
             trainer_config = TrainingConfig(
                 learning_rate=config.training.learning_rate,
                 probability_loss_weight=config.training.probability_loss_weight,
+                relative_score_weight=config.training.relative_score_weight,
                 l2_weight=config.training.l2_weight,
                 gradient_clip_norm=config.training.gradient_clip_norm,
                 batch_size=config.training.batch_size,
@@ -1162,6 +1197,7 @@ def load_trainer_checkpoint(
         TrainingConfig(
             learning_rate=config.training.learning_rate,
             probability_loss_weight=config.training.probability_loss_weight,
+            relative_score_weight=config.training.relative_score_weight,
             l2_weight=config.training.l2_weight,
             gradient_clip_norm=config.training.gradient_clip_norm,
             batch_size=config.training.batch_size,
@@ -1199,8 +1235,11 @@ def load_trainer_checkpoint(
     if file_sha256(checkpoint_path) != checkpoint_record["sha256"]:
         raise ArtifactError("checkpoint hash mismatch")
     payload = _load_checkpoint(checkpoint_path)
+    checkpoint_config = config_dict(config)
+    if "relative_score_weight" not in manifest.resolved_config["training"]:
+        checkpoint_config["training"].pop("relative_score_weight")
     config_hash = sha256(
-        json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
+        json.dumps(checkpoint_config, sort_keys=True).encode("utf-8")
     ).hexdigest()
     if payload.get("config_hash") != config_hash:
         raise ArtifactError("checkpoint config hash mismatch")

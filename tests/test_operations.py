@@ -20,8 +20,19 @@ from pytaaadl_rl.artifacts import (
     save_manifest,
 )
 from pytaaadl_rl.cli import build_parser
-from pytaaadl_rl.config import ConfigError, config_dict, load_config
-from pytaaadl_rl.data import MarketPanel, audit_market_panel, load_market_panel
+from pytaaadl_rl.config import (
+    ConfigError,
+    config_dict,
+    config_from_dict,
+    load_config,
+    write_config_toml,
+)
+from pytaaadl_rl.data import (
+    MarketDataError,
+    MarketPanel,
+    audit_market_panel,
+    load_market_panel,
+)
 from pytaaadl_rl.features import FeatureNormalizer
 from pytaaadl_rl.policy import StockSelectionPolicy
 from pytaaadl_rl.environment import PortfolioState
@@ -58,6 +69,28 @@ def test_config_rejects_unknown_keys_and_resolves_relative_paths(tmp_path) -> No
     source.write_text("[costs]\nfractional_shares = true\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="must be false"):
         load_config(source)
+
+
+def test_relative_score_config_defaults_round_trips_and_is_strict(tmp_path) -> None:
+    config = _config(tmp_path)
+    assert config.training.relative_score_weight == 0.0
+    enabled = replace(
+        config,
+        training=replace(config.training, relative_score_weight=0.1),
+    )
+    destination = tmp_path / "round-trip.toml"
+    write_config_toml(enabled, destination)
+    loaded = load_config(destination)
+    assert loaded.training.relative_score_weight == 0.1
+    old_payload = config_dict(enabled)
+    old_payload["training"].pop("relative_score_weight")
+    assert config_from_dict(old_payload).training.relative_score_weight == 0.0
+
+    for value in ("-0.1", "nan", "inf", "true"):
+        source = tmp_path / "invalid.toml"
+        source.write_text(f"[training]\nrelative_score_weight = {value}\n")
+        with pytest.raises(ConfigError, match="nonnegative|finite|numeric"):
+            load_config(source)
 
 
 def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
@@ -285,6 +318,107 @@ def test_relabel_training_decisions_preserves_features(tmp_path) -> None:
     assert relabeled.symbols == decision.symbols
     assert relabeled.fill_date == decision.fill_date
     assert relabeled.labels.tolist() != decision.labels.tolist()
+    assert relabeled.horizon_gains.shape == (2,)
+    expected = prices[6] / prices[1] - 1.0
+    torch.testing.assert_close(
+        relabeled.horizon_gains,
+        torch.from_numpy(expected),
+    )
+
+
+def test_relabel_training_decisions_rejects_invalid_active_prices(
+    tmp_path,
+) -> None:
+    dates = pd.bdate_range("2020-01-01", periods=12)
+    prices = np.full((len(dates), 2), 100.0)
+    panel = MarketPanel(
+        dates=tuple(value.date() for value in dates),
+        symbols=("A", "B"),
+        adjusted_close=prices,
+        source_path=tmp_path / "synthetic",
+        data_hash="synthetic",
+    )
+    pseudo = replace(
+        experiments.PseudoPricePanel.from_market_panel(panel),
+        prices=np.where(
+            np.arange(len(dates))[:, None] == 6,
+            np.array([[0.0, 100.0]]),
+            prices,
+        ),
+    )
+    decision = TrainingDecision(
+        stock_features=torch.zeros((2, 2, 9)),
+        global_context=torch.zeros(3),
+        labels=torch.zeros(2),
+        label_mask=torch.ones(2, dtype=torch.bool),
+        reward=0.0,
+        symbols=("A", "B"),
+        fill_date=dates[1].date(),
+    )
+
+    with pytest.raises(MarketDataError, match="invalid active fill or endpoint price"):
+        experiments.relabel_training_decisions(
+            (decision,), panel, pseudo, horizon_sessions=5, threshold_percent=2.0
+        )
+
+
+def test_build_training_decisions_skips_invalid_active_prices_with_reason(
+    synthetic_panel,
+) -> None:
+    from pytaaadl_rl.features import monthly_decision_indexes
+    from pytaaadl_rl.splits import PseudoPricePanel
+
+    panel = synthetic_panel
+    decision_index, _ = next(
+        pair for pair in monthly_decision_indexes(panel) if pair[0] >= 260
+    )
+    permitted = np.zeros(len(panel.dates), dtype=bool)
+    permitted[decision_index - 260 : decision_index + 80] = True
+    config = replace(
+        load_config(),
+        strategy=replace(
+            load_config().strategy, lookback_sessions=2, horizon_sessions=21
+        ),
+    )
+    pseudo = PseudoPricePanel.from_market_panel(panel, permitted)
+    with pytest.warns(RuntimeWarning, match="skipping training decision"):
+        baseline, baseline_metadata = experiments.build_training_decisions(
+            panel,
+            config,
+            pseudo=pseudo,
+            permitted=permitted,
+            withheld=(),
+        )
+    target_metadata = next(
+        row for row in baseline_metadata
+        if row["decision_date"] == panel.dates[decision_index].isoformat()
+    )
+    target_decision = baseline[
+        baseline_metadata.index(target_metadata)
+    ]
+    invalid_prices = pseudo.prices.copy()
+    fill_index = panel.dates.index(
+        pd.Timestamp(target_metadata["fill_date"]).date()
+    )
+    invalid_prices[
+        fill_index, panel.symbols.index(target_decision.symbols[0])
+    ] = 0.0
+    invalid_pseudo = replace(pseudo, prices=invalid_prices)
+
+    with pytest.warns(RuntimeWarning, match="skipping training decision"):
+        decisions, metadata = experiments.build_training_decisions(
+            panel,
+            config,
+            pseudo=invalid_pseudo,
+            permitted=permitted,
+            withheld=(),
+        )
+
+    assert all(
+        row["fill_date"] != panel.dates[fill_index].isoformat()
+        for row in metadata
+    )
+    assert decisions or metadata == []
 
 
 def test_adaptive_threshold_uses_improvement_and_decline_schedule(tmp_path) -> None:
@@ -877,6 +1011,58 @@ def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:
     torch.testing.assert_close(
         next(loaded.model.parameters()).cpu(),
         first_parameter,
+    )
+
+
+def test_legacy_manifest_and_checkpoint_load_for_inference(tmp_path) -> None:
+    config = replace(
+        _config(tmp_path),
+        strategy=replace(_config(tmp_path).strategy, number_stocks=2),
+        training=replace(
+            load_config(tmp_path / "experiment.toml").training,
+            seed=23,
+            seeds=(23,),
+            device="cpu",
+        ),
+    )
+    legacy_resolved = config_dict(config)
+    legacy_resolved["training"].pop("relative_score_weight")
+    legacy_hash = sha256(
+        json.dumps(legacy_resolved, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    run_dir = tmp_path / "runs" / "legacy-run"
+    checkpoint_path = run_dir / "checkpoints" / "epoch-00001.pt"
+    checkpoint_path.parent.mkdir(parents=True)
+    fixture = Path(__file__).parent / "fixtures" / "pre_relative_score_checkpoint.pt"
+    payload = torch.load(fixture, map_location="cpu", weights_only=False)
+    payload["config_hash"] = legacy_hash
+    torch.save(payload, checkpoint_path)
+    manifest = RunManifest(
+        schema_version=1,
+        run_id="legacy-run",
+        resolved_config=legacy_resolved,
+        input_hashes={},
+        git_commit="pre-relative-score",
+        git_dirty=False,
+        source_tree_hash="pre-relative-score",
+        software_status="completed",
+        checkpoints=[
+            {
+                "path": "checkpoints/epoch-00001.pt",
+                "epoch": 1,
+                "seed": 23,
+                "sha256": file_sha256(checkpoint_path),
+            }
+        ],
+    )
+
+    trainer, loaded = load_trainer_checkpoint(run_dir, manifest, seed=23)
+
+    assert trainer.config.relative_score_weight == 0.0
+    assert "relative_score_weight" not in loaded["config"]
+    torch.testing.assert_close(
+        next(trainer.model.parameters()).cpu(),
+        next(iter(payload["model_state_dict"].values())),
     )
 
 

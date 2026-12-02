@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from hashlib import sha256
 import json
@@ -25,6 +25,7 @@ from .selection import ProbabilityPrediction, Selection, select_probabilities
 class TrainingConfig:
     learning_rate: float = 3e-4
     probability_loss_weight: float = 1.0
+    relative_score_weight: float = 0.0
     l2_weight: float = 1e-5
     gradient_clip_norm: float = 5.0
     batch_size: int = 16
@@ -46,7 +47,20 @@ class TrainingConfig:
     def __post_init__(self) -> None:
         if self.learning_rate <= 0:
             raise ValueError("learning_rate must be positive")
-        if self.probability_loss_weight < 0 or self.l2_weight < 0:
+        if any(
+            not np.isfinite(value)
+            for value in (
+                self.probability_loss_weight,
+                self.relative_score_weight,
+                self.l2_weight,
+            )
+        ):
+            raise ValueError("loss weights must be finite")
+        if min(
+            self.probability_loss_weight,
+            self.relative_score_weight,
+            self.l2_weight,
+        ) < 0:
             raise ValueError("loss weights must be nonnegative")
         if self.gradient_clip_norm <= 0:
             raise ValueError("gradient_clip_norm must be positive")
@@ -83,6 +97,9 @@ class TrainingDecision:
     next_fill_prices: Mapping[str, float] | None = None
     segment: int = 0
     reward_excluded_symbols: tuple[str, ...] = ()
+    horizon_gains: Tensor = field(
+        default_factory=lambda: torch.empty(0, dtype=torch.float32)
+    )
 
     @property
     def target_labels(self) -> Tensor:
@@ -109,6 +126,9 @@ class LossBreakdown:
     baseline: float
     actions: tuple[SampledAction, ...]
     advantages: Tensor
+    relative_ranking_loss: Tensor = field(
+        default_factory=lambda: torch.tensor(0.0)
+    )
 
     @property
     def total_loss(self) -> Tensor:
@@ -171,6 +191,66 @@ def masked_bce(
     return nn.functional.binary_cross_entropy(
         probabilities[valid], labels.to(probabilities)[valid], reduction="mean"
     )
+
+
+def _pairwise_ranking_components(
+    logits: Tensor,
+    horizon_gains: Tensor,
+    mask: Tensor | None = None,
+) -> tuple[Tensor, int]:
+    if logits.ndim != 1 or horizon_gains.ndim != 1:
+        raise ValueError("logits and horizon gains must be one-dimensional")
+    if logits.shape != horizon_gains.shape:
+        raise ValueError("logits and horizon gains must have equal shapes")
+    valid = (
+        torch.ones_like(logits, dtype=torch.bool)
+        if mask is None
+        else torch.as_tensor(mask, dtype=torch.bool, device=logits.device)
+    )
+    if valid.shape != logits.shape:
+        raise ValueError("pair mask must match logit shape")
+    gains = horizon_gains.detach().cpu()
+    valid_cpu = valid.detach().cpu()
+    if torch.any(valid_cpu) and not torch.isfinite(gains[valid_cpu]).all():
+        raise ValueError("valid horizon gains must be finite")
+    indexes = torch.nonzero(valid_cpu, as_tuple=False).flatten()
+    if indexes.numel() < 2:
+        return logits.sum() * 0.0, 0
+    left, right = torch.triu_indices(
+        indexes.numel(), indexes.numel(), offset=1
+    )
+    left_indexes = indexes[left]
+    right_indexes = indexes[right]
+    left_gains = gains[left_indexes]
+    right_gains = gains[right_indexes]
+    tied = left_gains == right_gains
+    if torch.all(tied):
+        return logits.sum() * 0.0, 0
+    winner_indexes = torch.where(
+        left_gains > right_gains, left_indexes, right_indexes
+    )
+    loser_indexes = torch.where(
+        left_gains > right_gains, right_indexes, left_indexes
+    )
+    winner_indexes = winner_indexes[~tied]
+    loser_indexes = loser_indexes[~tied]
+    winner_indexes = winner_indexes.to(logits.device)
+    loser_indexes = loser_indexes.to(logits.device)
+    margins = logits[winner_indexes] - logits[loser_indexes]
+    losses = nn.functional.softplus(-margins)
+    return losses.sum(), int(losses.numel())
+
+
+def pairwise_ranking_loss(
+    logits: Tensor,
+    horizon_gains: Tensor,
+    mask: Tensor | None = None,
+) -> Tensor:
+    """Return mean RankNet loss for valid, non-tied stock pairs."""
+    total, pair_count = _pairwise_ranking_components(
+        logits, horizon_gains, mask
+    )
+    return total / pair_count if pair_count else total
 
 
 def l2_parameter_penalty(model: nn.Module) -> Tensor:
@@ -239,6 +319,8 @@ class ReinforceTrainer:
         self.optimizer.zero_grad(set_to_none=True)
         bce_sums: list[Tensor] = []
         valid_label_counts = 0
+        ranking_sums: list[Tensor] = []
+        ranking_pair_count = 0
         log_terms: list[Tensor] = []
         returns: list[Tensor] = []
         episode_rewards: list[list[float]] = []
@@ -259,6 +341,8 @@ class ReinforceTrainer:
                 features = decision.stock_features.to(self.device)
                 if self.normalizer is not None:
                     features = self.normalizer.transform(features)
+                if not isinstance(features, Tensor):
+                    raise TypeError("normalized stock features must be a tensor")
                 if decision.has_execution_data:
                     fill_prices = dict(decision.fill_prices or {})
                     pre_trade = mark_to_market(state, fill_prices)
@@ -274,7 +358,12 @@ class ReinforceTrainer:
                     )
                 else:
                     context = decision.global_context.to(self.device)
-                probabilities = self.model(features, context)
+                logits: Tensor | None = None
+                if self.config.relative_score_weight:
+                    logits = self.model.forward_logits(features, context)
+                    probabilities = torch.sigmoid(logits)
+                else:
+                    probabilities = self.model(features, context)
                 if probabilities.numel() != decision.labels.numel():
                     raise ValueError("label count must match the scored symbol count")
                 if not torch.isfinite(probabilities).all():
@@ -291,6 +380,13 @@ class ReinforceTrainer:
                     )
                 )
                 valid_label_counts += int(valid.sum().item())
+                if self.config.relative_score_weight:
+                    assert logits is not None
+                    ranking_sum, pair_count = _pairwise_ranking_components(
+                        logits, decision.horizon_gains, valid
+                    )
+                    ranking_sums.append(ranking_sum)
+                    ranking_pair_count += pair_count
                 action = sample_plackett_luce(
                     probabilities,
                     number_stocks=self.config.number_stocks,
@@ -421,10 +517,17 @@ class ReinforceTrainer:
             probability_bce = torch.stack(bce_sums).sum() / valid_label_counts
         else:
             probability_bce = flat_log_terms.sum() * 0.0
+        if ranking_pair_count:
+            relative_ranking_loss = (
+                torch.stack(ranking_sums).sum() / ranking_pair_count
+            )
+        else:
+            relative_ranking_loss = flat_log_terms.sum() * 0.0
         l2 = l2_parameter_penalty(self.model)
         loss = (
             policy_gradient
             + self.config.probability_loss_weight * probability_bce
+            + self.config.relative_score_weight * relative_ranking_loss
             + self.config.l2_weight * l2
         )
         loss.backward()
@@ -452,6 +555,7 @@ class ReinforceTrainer:
             baseline=self.baseline,
             actions=tuple(actions),
             advantages=advantages.detach(),
+            relative_ranking_loss=relative_ranking_loss.detach(),
         )
 
     def evaluate_calibration(
@@ -661,6 +765,9 @@ class ReinforceTrainer:
             baseline=self.baseline,
             actions=tuple(action for item in values for action in item.actions),
             advantages=torch.cat([item.advantages for item in values]),
+            relative_ranking_loss=torch.stack(
+                [item.relative_ranking_loss for item in values]
+            ).mean(),
         )
 
     def checkpoint(self) -> dict[str, object]:
@@ -699,10 +806,24 @@ class ReinforceTrainer:
         """Restore a compatible checkpoint; corruption remains a hard error."""
         config = payload.get("config")
         expected = asdict(self.config)
+        if (
+            not inference_only
+            and isinstance(config, dict)
+            and float(config.get("relative_score_weight", 0.0))
+            != expected["relative_score_weight"]
+        ):
+            raise ValueError(
+                "checkpoint training objective is incompatible: "
+                "relative_score_weight differs"
+            )
         if isinstance(config, dict):
             config = {**expected, **config}
         if inference_only and isinstance(config, dict):
-            config = {**config, "device": expected["device"]}
+            config = {
+                **config,
+                "device": expected["device"],
+                "relative_score_weight": expected["relative_score_weight"],
+            }
         if not isinstance(config, dict) or config != expected:
             raise ValueError("checkpoint training configuration is incompatible")
         model_state = payload.get("model_state_dict")

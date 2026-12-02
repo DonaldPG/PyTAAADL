@@ -32,6 +32,7 @@ epochs = 100
 batch_size = 16
 learning_rate = 0.0003
 probability_loss_weight = 1.0
+relative_score_weight = 0.1
 l2_weight = 0.00001
 discount_factor = 0.99
 baseline_update_rate = 0.01

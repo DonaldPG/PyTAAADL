@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import math
 from datetime import date
+from pathlib import Path
+import random
 
+import numpy as np
 import torch
 import pytest
 
@@ -18,6 +21,7 @@ from pytaaadl_rl.training import (
     TrainingConfig,
     TrainingDecision,
     masked_bce,
+    pairwise_ranking_loss,
     resolve_device,
     return_to_go,
     training_smoke_test,
@@ -355,3 +359,164 @@ def test_tiny_training_smoke_has_finite_updates() -> None:
 
     assert torch.isfinite(result.loss)
     assert torch.isfinite(result.probability_bce)
+
+
+def test_pairwise_ranking_loss_uses_higher_gain_as_winner() -> None:
+    gains = torch.tensor([0.20, 0.05])
+
+    wrong_order = pairwise_ranking_loss(torch.tensor([-1.0, 1.0]), gains)
+    right_order = pairwise_ranking_loss(torch.tensor([1.0, -1.0]), gains)
+
+    assert right_order < wrong_order
+
+
+def test_pairwise_ranking_loss_ignores_ties_and_masked_stocks() -> None:
+    logits = torch.tensor([3.0, -2.0, 1.0])
+    gains = torch.tensor([0.2, 0.1, 0.2])
+
+    assert pairwise_ranking_loss(logits, gains).item() == pytest.approx(
+        (
+            torch.nn.functional.softplus(torch.tensor(-5.0))
+            + torch.nn.functional.softplus(torch.tensor(-3.0))
+        ).item()
+        / 2
+    )
+    assert pairwise_ranking_loss(
+        logits, gains, torch.tensor([False, True, False])
+    ).item() == 0.0
+    assert pairwise_ranking_loss(
+        logits, torch.tensor([0.2, 0.1, 0.0]), torch.tensor([True, False, True])
+    ).item() == pytest.approx(
+        torch.nn.functional.softplus(torch.tensor(-2.0)).item()
+    )
+    assert pairwise_ranking_loss(
+        torch.tensor([1.0]), torch.tensor([0.1])
+    ).item() == 0.0
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_pairwise_ranking_loss_keeps_float64_gains_off_mps() -> None:
+    logits = torch.tensor([1.0, -1.0], device="mps")
+    gains = torch.tensor([0.2, 0.1], dtype=torch.float64)
+
+    loss = pairwise_ranking_loss(logits, gains)
+
+    assert loss.device.type == "mps"
+    assert loss.item() == pytest.approx(
+        torch.nn.functional.softplus(torch.tensor(-2.0)).item()
+    )
+
+
+def test_relative_ranking_update_moves_winner_logit_above_loser() -> None:
+    config = TrainingConfig(
+        seed=12,
+        number_stocks=2,
+        batch_size=1,
+        probability_loss_weight=0.0,
+        relative_score_weight=0.1,
+        l2_weight=0.0,
+        risk_adjusted_objective_weight=0.0,
+    )
+    trainer = ReinforceTrainer(StockSelectionPolicy(), config)
+    decision = TrainingDecision(
+        stock_features=torch.arange(2 * 4 * 9, dtype=torch.float32).reshape(
+            2, 4, 9
+        ) / 100.0,
+        global_context=torch.zeros(3),
+        labels=torch.tensor([0.0, 0.0]),
+        label_mask=torch.ones(2, dtype=torch.bool),
+        reward=0.0,
+        horizon_gains=torch.tensor([0.2, -0.1]),
+    )
+    before = trainer.model.forward_logits(
+        decision.stock_features, decision.global_context
+    ).detach()
+
+    result = trainer.train_episodes(((decision,),))
+
+    after = trainer.model.forward_logits(
+        decision.stock_features, decision.global_context
+    ).detach()
+    assert (after[0] - after[1]) > (before[0] - before[1])
+    assert result.relative_ranking_loss >= 0
+
+
+def test_disabled_ranking_matches_pre_change_fixture_update() -> None:
+    fixtures = Path(__file__).parent / "fixtures"
+    legacy = torch.load(
+        fixtures / "pre_relative_score_checkpoint.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    expected = torch.load(
+        fixtures / "pre_relative_score_update.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    config = TrainingConfig(seed=23, device="cpu", number_stocks=2)
+    trainer = ReinforceTrainer(
+        StockSelectionPolicy(), config, initialize_parameters=False
+    )
+    trainer.load_checkpoint(legacy)
+    decision = TrainingDecision(
+        stock_features=torch.arange(2 * 4 * 9, dtype=torch.float32).reshape(
+            2, 4, 9
+        ) / 100.0,
+        global_context=torch.tensor([1.0, 0.5, 0.25]),
+        labels=torch.tensor([1.0, 0.0]),
+        label_mask=torch.tensor([True, True]),
+        reward=0.01,
+    )
+    python_rng = random.getstate()
+    numpy_rng = np.random.get_state()
+    torch_rng = torch.get_rng_state().clone()
+
+    result = trainer.train_episodes(((decision,),))
+
+    actual = trainer.checkpoint()
+    torch.testing.assert_close(result.loss, expected["loss"])
+    assert actual["baseline"] == expected["baseline"]
+    assert torch.equal(actual["generator_state"], expected["generator_state"])
+    for key, value in actual["model_state_dict"].items():
+        torch.testing.assert_close(value, expected["model_state_dict"][key])
+    for name, parameter in trainer.model.named_parameters():
+        if parameter.grad is not None:
+            torch.testing.assert_close(
+                parameter.grad.cpu(), expected["model_gradients"][name]
+            )
+    assert random.getstate() == python_rng
+    assert np.random.get_state()[0] == numpy_rng[0]
+    for left, right in zip(np.random.get_state()[1], numpy_rng[1], strict=True):
+        assert left == right
+    assert np.random.get_state()[2:] == numpy_rng[2:]
+    assert torch.equal(torch.get_rng_state(), torch_rng)
+
+    actual_optimizer = actual["optimizer_state_dict"]
+    expected_optimizer = expected["optimizer_state_dict"]
+    assert actual_optimizer.keys() == expected_optimizer.keys()
+    assert actual_optimizer["state"].keys() == expected_optimizer["state"].keys()
+    for key in actual_optimizer["state"]:
+        assert actual_optimizer["state"][key].keys() == expected_optimizer["state"][key].keys()
+        for state_key in actual_optimizer["state"][key]:
+            actual_value = actual_optimizer["state"][key][state_key]
+            expected_value = expected_optimizer["state"][key][state_key]
+            if isinstance(actual_value, torch.Tensor):
+                torch.testing.assert_close(actual_value, expected_value)
+            else:
+                assert actual_value == expected_value
+
+
+def test_incompatible_resume_rejects_different_ranking_objective() -> None:
+    checkpoint = ReinforceTrainer(
+        StockSelectionPolicy(), TrainingConfig(relative_score_weight=0.1)
+    ).checkpoint()
+
+    with pytest.raises(ValueError, match="training objective.*relative_score_weight"):
+        ReinforceTrainer(
+            StockSelectionPolicy(), TrainingConfig(relative_score_weight=0.0)
+        ).load_checkpoint(checkpoint)
+
+    inference = ReinforceTrainer(
+        StockSelectionPolicy(), TrainingConfig(relative_score_weight=0.0)
+    )
+    inference.load_checkpoint(checkpoint, inference_only=True)
