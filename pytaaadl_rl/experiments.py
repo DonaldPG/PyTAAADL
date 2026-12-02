@@ -579,6 +579,8 @@ def train_run(
                 [decision.stock_features for decision in strict_train]
             )
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
+            from .environment import AccountingError
+            from .full_history import report_full_history
 
             print(
                 f"train: preparing inference comparison for development year {validation_year}",
@@ -958,6 +960,37 @@ def train_run(
                     "training_decisions": len(strict_train),
                     "calibration": best_record["calibration"],
                 }
+                history: dict[str, Any]
+                try:
+                    selected_path = run_dir / str(best_record["path"])
+                    if file_sha256(selected_path) != best_record["sha256"]:
+                        raise ArtifactError("selected checkpoint hash mismatch")
+                    trainer.load_checkpoint(_load_checkpoint(selected_path), inference_only=True)
+                    history = report_full_history(
+                        panel, config, trainer, run_dir, manifest.run_id,
+                        seed, int(best_record["epoch"]),
+                    )
+                except (AccountingError, MarketDataError, OSError) as exc:
+                    history = {"status": "unavailable", "reason": str(exc)}
+                seed_metrics[str(seed)]["full_history"] = history
+                append_event(run_dir, {"event": "full_history_report", "seed": seed, **history})
+                if history["status"] == "completed":
+                    score = history["beat_bh_percent"]
+                    print(
+                        f"full-history exploratory: seed={seed} "
+                        f"epoch={best_record['epoch']} "
+                        f"traded={history['traded']['final_value']:,.2f} "
+                        f"sharpe={_format_optional_float(history['traded']['sharpe'])} "
+                        f"BH={history['bh']['final_value']:,.2f} "
+                        f"sharpe={_format_optional_float(history['bh']['sharpe'])} "
+                        f"beat_BH={f'{score:.1f}%' if score is not None else 'unavailable'}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"full-history report unavailable for seed={seed}: {history['reason']}",
+                        file=sys.stderr, flush=True,
+                    )
                 if seed == config.training.seed:
                     primary_loss = seed_metrics[str(seed)]
             manifest.split = {

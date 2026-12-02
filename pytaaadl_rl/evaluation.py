@@ -123,6 +123,7 @@ def _predict_selection(
     portfolio_state: PortfolioState | None = None,
     prior_turnover: float = 0.0,
     prepared_decision: MonthlyDecision | None = None,
+    universe_size: int | None = None,
 ) -> Selection:
     try:
         decision_index = panel.dates.index(decision_date)
@@ -158,7 +159,9 @@ def _predict_selection(
             context = torch.tensor(
                 [
                     portfolio_state.cash / denominator,
-                    len(eligible_symbols) / max(1, len(panel.universe_symbols)),
+                    len(eligible_symbols) / max(
+                        1, len(panel.universe_symbols) if universe_size is None else universe_size
+                    ),
                     prior_turnover,
                 ],
                 dtype=torch.float32,

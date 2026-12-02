@@ -20,7 +20,11 @@ The `experiment/rl-mode` implementation:
 - records deterministic configurations, checkpoints, metrics, and reports; and
 - supports reproducible model-portfolio forward testing without placing real orders.
 
-The final holdout is not an ordinary tuning dataset. It must only be evaluated after implementation and candidate selection are frozen, and `holdout_approved` must explicitly be set to `true`.
+The explicit locked-holdout evaluation requires frozen candidates and
+`holdout_approved = true`. The automatic full-history training report described
+below also includes those dates without that approval; viewing or using it for
+tuning compromises their independence. Treat it as exploratory, not a locked
+holdout test.
 
 ## How the RL method works
 
@@ -224,6 +228,52 @@ Run the configured multi-seed experiment:
 ```bash
 uv run pytaaadl-rl train --config rl-experiment.toml
 ```
+
+#### Exploratory full-history report
+
+After each seed finishes training, the selected checkpoint is used for a
+read-only backtest across all stocks and dates in the loaded price panel,
+including the training, validation, withheld-stock, and locked-holdout data.
+It does not change training or checkpoint selection. The result is exploratory
+and is neither an out-of-sample backtest nor an independent holdout evaluation.
+
+The report starts at the first monthly decision with at least 15 candidates.
+For each decision it requires valid prices throughout the model's full feature
+history (`lookback_sessions + 252 - 1` prior sessions), and excludes any stock
+with five consecutive unchanged daily returns in that history, using the
+configured return tolerance. This report-only filter does not change the
+existing training and evaluation repeated-price rules. Decisions use the first
+trading session's close and fill on the next session. When fewer than 15 stocks
+qualify, both portfolios move to cash until enough stocks qualify again.
+
+The traded portfolio uses the selected model and configured selection threshold.
+The red `BH` curve is an equal-weight portfolio rebalanced monthly across all
+eligible candidates, not a static buy-and-hold portfolio. Both use the
+configured costs. Traded uses whole shares; BH uses fractional shares to keep
+every candidate equally weighted. Missing or invalid held
+prices or execution prices make the report unavailable rather than imputing a
+return. If no month qualifies, the report is unavailable.
+
+The run directory contains `full-history-seed-<seed>-epoch-<epoch>.png`
+and a matching JSON file with daily values and monthly comparisons. For display
+only, the plot scales both histories to start at $10,000; the simulation, JSON,
+and stdout retain the configured starting value and actual whole-share results.
+The plot uses fixed logarithmic limits of 7,000 to 10 billion, so normalized
+values outside that range are clipped. It shows trailing 1, 2, 3, 5, 10, and 15-year return,
+Sharpe, and average drawdown, plus run, seed, epoch, JSON configuration, and
+creation time. Periods without enough daily observations show `-`.
+
+The stdout summary shows the final traded and BH values and daily-return
+Sharpe ratios, plus `beat_BH`. For each completed or partially observed holding
+period with at least two daily values, it awards one point each when traded
+percentage profit, daily-return Sortino, or average drawdown is higher than BH.
+Drawdowns are negative, so a less negative drawdown is higher. Sortino with no
+negative daily returns is treated as zero for this comparison. The percentage
+is points divided by three times the number of compared periods, not by the
+number of BH stocks; monthly candidate and actual holding counts are in JSON.
+The final partial period is included if it has enough observations. Sharpe and
+Sortino use `sqrt(252)` annualization and zero risk-free return. Sharpe is unavailable when daily
+returns have no variation.
 
 #### Understanding training seeds
 

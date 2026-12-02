@@ -550,10 +550,28 @@ def test_training_saves_only_new_policy_value_risk_highs(
         experiments, "build_training_decisions",
         lambda *args, **kwargs: ([decision, decision], [metadata, metadata]),
     )
-    monkeypatch.setattr(
-        ReinforceTrainer, "train_episodes",
-        lambda *args: SimpleNamespace(loss=1.0, probability_bce=1.0, policy_gradient=1.0, grad_norm=1.0),
-    )
+    def train_step(trainer, *_args):
+        with torch.no_grad():
+            next(trainer.model.parameters()).add_(1.0)
+        return SimpleNamespace(loss=1.0, probability_bce=1.0, policy_gradient=1.0, grad_norm=1.0)
+
+    monkeypatch.setattr(ReinforceTrainer, "train_episodes", train_step)
+    from pytaaadl_rl import full_history
+    reported = []
+
+    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch):
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        record = next(
+            item for item in manifest["checkpoints"]
+            if item["seed"] == seed and item["epoch"] == epoch
+        )
+        checkpoint = torch.load(run_dir / record["path"], map_location="cpu", weights_only=False)
+        for key, value in trainer.model.state_dict().items():
+            assert torch.equal(value.cpu(), checkpoint["model_state_dict"][key])
+        reported.append(epoch)
+        return {"status": "unavailable", "reason": "test fixture"}
+
+    monkeypatch.setattr(full_history, "report_full_history", report)
     calibration_scores = iter(
         [1, 2, 100, 100, 100, 100, 100, 100, 1]
         if mode in {"resume", "legacy"} else [1, 2, 100, 100, 100, 1]
@@ -643,6 +661,7 @@ def test_training_saves_only_new_policy_value_risk_highs(
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == (
         4 if risk_metric == "sortino" else 2
     )
+    assert reported == [4 if risk_metric == "sortino" else 2]
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]

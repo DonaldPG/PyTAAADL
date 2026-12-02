@@ -261,26 +261,43 @@ def build_monthly_decision(
     withheld_symbols: Sequence[str] = (),
     maximum_repeated_sessions_per_month: int = 5,
     repeat_return_atol: float = 1e-12,
+    eligible_symbols: Sequence[str] | None = None,
 ) -> MonthlyDecision:
     if decision_index + 1 >= len(panel.dates):
         raise MarketDataError("decision has no next-session fill")
     permitted = _permission_array(len(panel.dates), permitted_sessions)
     if not permitted[decision_index : decision_index + 2].all():
         raise MarketDataError("decision and fill must be in the same permitted segment")
-    eligible = eligibility_at_decision(
-        panel,
-        decision_index,
-        lookback_sessions,
-        permitted_sessions=permitted_sessions,
-        withheld_symbols=withheld_symbols,
-        maximum_repeated_sessions_per_month=maximum_repeated_sessions_per_month,
-        repeat_return_atol=repeat_return_atol,
-    )
+    if eligible_symbols is None:
+        eligible = eligibility_at_decision(
+            panel,
+            decision_index,
+            lookback_sessions,
+            permitted_sessions=permitted_sessions,
+            withheld_symbols=withheld_symbols,
+            maximum_repeated_sessions_per_month=maximum_repeated_sessions_per_month,
+            repeat_return_atol=repeat_return_atol,
+        )
+    else:
+        eligible = tuple(eligible_symbols)
+        if (
+            len(set(eligible)) != len(eligible)
+            or any(symbol not in panel.symbols for symbol in eligible)
+            or not contiguous_history_eligible(
+                panel, decision_index, lookback_sessions,
+                permitted_sessions=permitted_sessions,
+            )
+        ):
+            raise MarketDataError("invalid explicit eligibility for monthly decision")
     tensor = np.empty((len(eligible), lookback_sessions, len(FEATURE_NAMES)))
     earliest = decision_index - ((lookback_sessions - 1) + 252)
     column_by_symbol = {symbol: index for index, symbol in enumerate(panel.symbols)}
     for row, symbol in enumerate(eligible):
         history = panel.adjusted_close[:, column_by_symbol[symbol]]
+        if not np.all(np.isfinite(history[earliest : decision_index + 1])) or np.any(
+            history[earliest : decision_index + 1] <= 0
+        ):
+            raise MarketDataError(f"invalid feature history for {symbol}")
         for local_index, session_index in enumerate(
             range(decision_index - lookback_sessions + 1, decision_index + 1)
         ):
