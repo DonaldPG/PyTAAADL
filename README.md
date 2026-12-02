@@ -250,21 +250,72 @@ The traded portfolio uses the selected model and configured selection threshold.
 The red `BH` curve is an equal-weight portfolio rebalanced monthly across all
 eligible candidates, not a static buy-and-hold portfolio. Both use the
 configured costs. Traded uses whole shares; BH uses fractional shares to keep
-every candidate equally weighted. Missing or invalid held
-prices or execution prices make the report unavailable rather than imputing a
-return. If no month qualifies, the report is unavailable.
+every candidate equally weighted. If no month qualifies, the report is unavailable.
+
+`[data].preprocess_backtest_prices = true` (the default, including when omitted)
+temporarily despikes, linearly interpolates interior gaps, and fills leading
+gaps in **in-memory copies only** for this report's daily plot valuations.
+Set it to `false` or use `--set data.preprocess_backtest_prices=false` to
+disable those three steps. Repaired stock histories are never written to HDF5
+or another quote store. This does not change training, ordinary evaluation,
+forward testing, raw eligibility, model feature tensors, SMA measures, or
+extrapolation algorithms.
+
+The algorithm follows PyTAAA's `cleanspikes -> interpolate -> cleantobeginning`,
+with finite-ratio medians so a separate NaN does not disable spike detection.
+It keeps the spike threshold of 5 and stabilizer of `1e-5`. Spikes next to gaps
+may remain undetected; unusual genuine moves may be flagged. Trailing gaps
+and entirely missing histories remain missing. Global spike statistics,
+interior interpolation, and leading fills use later observations: these are
+**retrospective exploratory marks**, not causal or investable results.
+Trades still execute at actual raw same-session quotes, even if despiking
+flagged them. Plot marks and execution prices can therefore differ.
+
+In either flag mode, an existing holding with a missing usable mark or raw
+sale quote uses the last observed valid price on or before that date in the
+same calendar month. At month-end (including the final partial month), a
+missing raw quote uses that month's last observed price rather than an
+interpolation with a later month. A preceding-month price may bridge the
+first-session decision and its next-session fill **only for complete
+liquidation**. There is no unlimited carry-forward. Newly purchased or
+increased holdings require an actual raw fill quote; neither interpolation
+nor a stale fallback permits a buy. Impermissible retention, missing execution
+data, or a holding without an allowed observed quote makes the report
+explicitly unavailable. This fallback does not apply outside this report.
 
 The run directory contains `full-history-seed-<seed>-epoch-<epoch>.png`
-and a matching JSON file with daily values and monthly comparisons. For display
-only, the plot scales both histories to start at $10,000; the simulation, JSON,
+and a matching JSON file with daily values and monthly comparisons. The
+calibration-selected epoch's plot compares its history, the best
+development-score checkpoint's history, and BH. Labels identify both epochs;
+if they are the same, their curves overlap. The companion JSON includes the
+development model's daily values and metrics. The development checkpoint also
+has its own report when it is different. For display
+only, the plot scales all three histories to start at $10,000; the simulation, JSON,
 and stdout retain the configured starting value and actual whole-share results.
 The plot uses fixed logarithmic limits of 7,000 to 10 billion, so normalized
-values outside that range are clipped. It shows trailing 1, 2, 3, 5, 10, and 15-year return,
+values outside that range are clipped. It shows trailing 1, 2, 3, 5, 10, 15, and
+20-year metrics for each model and BH: annualized profit,
 Sharpe, and average drawdown, plus run, seed, epoch, JSON configuration, and
-creation time. Periods without enough daily observations show `-`.
+creation time. A year is 252 sessions; annualized profit for both models and BH is
+`(ending value / starting value) ** (1 / years) - 1`. Periods without enough daily
+observations show `-`.
+The plot identifies retrospective repaired marks when enabled. JSON records
+the preprocessing policy, per-symbol repair counts, and individual observed
+fallback events (portfolio, purpose, valuation/source dates, symbol, price,
+and reason), but never a repaired stock-history matrix.
 
-The stdout summary shows the final traded and BH values and daily-return
-Sharpe ratios, plus `beat_BH`. For each completed or partially observed holding
+Post-seed reports construct monthly raw-price features with vectorized NumPy
+windows. Calibration and development model backtests share eligibility,
+valuation-price preparation, calendar indexes, and a date/symbol feature cache;
+model inference and portfolio accounting remain separate and chronological.
+The nine-channel float64 cache uses about 324 MiB for a 6,776-session,
+697-stock panel and is released after the seed's reports. This acceleration
+does not change training, calibration scoring, ordinary evaluation, or
+recommendation feature construction. It does not add parallel CPU workers.
+
+The stdout summary shows separate best-development and best-calibration lines
+with their epochs, whole-number final traded and BH values, daily-return Sharpe
+ratios, and `beat_BH`. For each completed or partially observed holding
 period with at least two daily values, it awards one point each when traded
 percentage profit, daily-return Sortino, or average drawdown is higher than BH.
 Drawdowns are negative, so a less negative drawdown is higher. Sortino with no
@@ -324,11 +375,13 @@ The example shows that a higher account value need not yield the highest
 combined score. It does not claim these values are actual results or that the
 highest-scoring seed will perform best in another period.
 
-The development-year combined score is a **per-seed checkpoint-saving gate**,
-not an automatic contest that selects the best seed for recommendations.
-Separately, calibration ranks each seed's saved checkpoints using the same
-formula calculated on the calibration slice, followed by portfolio return,
-risk ratio, lower probability error, and selection coverage as tie-breakers.
+The development-year combined score and calibration score independently
+determine when a per-seed checkpoint is saved. Calibration ranks every epoch
+using the same formula calculated on the calibration slice, followed by
+portfolio return, risk ratio, lower probability error, and selection coverage
+as tie-breakers. The best calibration checkpoint is the default for evaluation
+and recommendations; the best development checkpoint is also retained for
+comparison. This is not an automatic contest between seeds.
 The development-year and calibration scores can differ because they use
 different periods.
 
@@ -359,13 +412,13 @@ Inference and development backtests continue to use the configured
 The last 20% of development training decisions form a chronological calibration
 slice. After every epoch, it records deterministic portfolio return, Sharpe,
 probability BCE, and selection coverage. The best calibration checkpoint is
-selected from the saved checkpoints for each seed and is used by evaluation
-and recommendation commands; the selected epoch can be earlier than the final
-epoch. A checkpoint is saved only when the development-year combined score
-reaches a strict new high for that seed. An undefined or non-finite score
-cannot establish a high. Thus the
-development validation year influences which checkpoints are eligible for
-selection; it is not an independent evaluation.
+selected across all epochs for each seed and is used by evaluation and
+recommendation commands; the selected epoch can be earlier than the final
+epoch. A checkpoint is saved when either the development-year combined score
+or calibration ranking reaches a new high for that seed. An undefined or
+non-finite score cannot establish a high for its own metric. The development
+validation year still influences adaptive training thresholds and checkpoint
+comparison; it is not an independent evaluation.
 
 After each epoch, training reports an inference-only backtest on the development
 validation year to stdout and writes an `epoch_backtest` record to the run's
@@ -381,17 +434,20 @@ selection, adaptive-threshold decisions, and the stdout table. Both ratios are
 still retained in JSONL records.
 
 Epoch progress is also emitted as an aligned `training:` table on stdout.
-Account values in human-readable output are truncated to whole dollars with
-thousands separators, and Sharpe ratios use three decimal places. The JSONL
+Account values and calibration scores in human-readable output are truncated
+to whole numbers with thousands separators, and risk ratios use three decimal places. The JSONL
 record retains the full-precision numeric fields and adds the human-readable
 values in a `display` object. `beat_basket` is marked when the selected policy
 risk metric is strictly above the basket, and `new_high_risk` is marked when
 the seed reaches a new development-year maximum. `new_best_value_risk` marks
 the epochs whose full-precision combined score is a strict new high and whose
-weights are saved. If no finite score is achieved
-for a seed, training fails rather than producing a checkpoint for that seed.
-Resume restarts from the latest saved high, so epochs since that checkpoint
-are repeated. Sortino checkpoints created under the earlier raw-product scoring
+weights are saved. The table also shows `calibration_score` and marks
+`new_best_calibration`; a calibration-only high saves weights too. If no
+finite calibration score is achieved for a seed, training fails explicitly.
+Resume restarts from the latest saved high of either kind, so epochs since
+that checkpoint are repeated. Runs made before the dual-high checkpoint
+policy cannot be resumed under it: start a new run, because prior
+calibration-only highs may not have been saved. Sortino checkpoints created under the earlier raw-product scoring
 method cannot be resumed with the new method; start a new run instead.
 Checkpoints created before the development score was recorded also cannot be
 resumed under this policy.

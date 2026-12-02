@@ -59,6 +59,18 @@ def test_config_rejects_unknown_keys_and_resolves_relative_paths(tmp_path) -> No
         load_config(source)
 
 
+def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
+    assert _config(tmp_path).data.preprocess_backtest_prices is True
+    source = tmp_path / "plot.toml"
+    source.write_text("[data]\npreprocess_backtest_prices = false\n")
+    assert load_config(source).data.preprocess_backtest_prices is False
+    assert load_config(source, overrides=["data.preprocess_backtest_prices=true"]).data.preprocess_backtest_prices
+    for value in ('"true"', "1", "0.0"):
+        source.write_text(f"[data]\npreprocess_backtest_prices = {value}\n")
+        with pytest.raises(ConfigError, match="must be boolean"):
+            load_config(source)
+
+
 def test_cli_help_lists_operational_commands() -> None:
     help_text = build_parser().format_help()
     assert "audit" in help_text
@@ -210,16 +222,19 @@ def test_training_progress_formats_aligned_display_values() -> None:
         new_high_risk=True,
         new_best_value_risk=True,
         risk_metric="sortino",
+        calibration_value=12345.6789,
+        new_best_calibration=True,
     )
 
     assert "116,318" in row
     assert "1.268" in row
     assert "117,045" in row
     assert "1.300" in row
+    assert "12,345" in row
     header = experiments._training_table_header(epochs=100, risk_metric="sortino")
     assert "stock_sortino" not in header
     assert "invested/cash" not in header
-    assert row.endswith("0/0            x                 x                    x")
+    assert row.split()[-5:] == ["0/0", "x", "x", "x", "x"]
     assert experiments._formatted_progress_metrics(policy, basket) == {
         "policy_value": "116,318",
         "policy_sortino": "1.268",
@@ -450,6 +465,15 @@ def test_training_emits_epoch_inference_comparison(
     policy["sortino_ratio"] = 1.1
     monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
     monkeypatch.setattr(evaluation, "progress_policy_backtest", lambda *args: policy)
+    monkeypatch.setattr(
+        ReinforceTrainer, "evaluate_calibration",
+        lambda *args, **kwargs: {
+            "terminal_account_value": 100.0, "sortino_ratio": 1.0,
+            "sharpe_ratio": 1.0, "portfolio_return": 0.0,
+            "probability_bce": 0.5, "selection_coverage": 1.0,
+            "decision_count": 1,
+        },
+    )
 
     output = experiments.train_run(config)
     events_path = Path(output["artifact_dir"]) / "events.jsonl"
@@ -486,6 +510,9 @@ def test_training_emits_epoch_inference_comparison(
     assert progress["beat_basket"] is True
     assert progress["new_high_risk"] is True
     assert progress["new_best_value_risk"] is True
+    assert progress["calibration_score"] == 100.0
+    assert progress["new_best_calibration"] is True
+    assert "calibration_score" in captured.out
 
 
 @pytest.mark.parametrize(
@@ -515,12 +542,10 @@ def test_calibration_sortino_score_compresses_risk_but_sharpe_is_unchanged() -> 
 
 
 @pytest.mark.parametrize("risk_metric", ["sortino", "sharpe"])
-@pytest.mark.parametrize("mode", ["normal", "resume", "undefined", "legacy"])
-def test_training_saves_only_new_policy_value_risk_highs(
+@pytest.mark.parametrize("mode", ["normal", "resume", "legacy", "undefined_calibration", "undefined_development"])
+def test_training_saves_calibration_or_development_highs(
     tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
 ) -> None:
-    if mode == "legacy" and risk_metric != "sortino":
-        pytest.skip("Sharpe scoring is unchanged")
     config = _config(tmp_path)
     config = replace(
         config,
@@ -558,8 +583,12 @@ def test_training_saves_only_new_policy_value_risk_highs(
     monkeypatch.setattr(ReinforceTrainer, "train_episodes", train_step)
     from pytaaadl_rl import full_history
     reported = []
+    combined = []
 
-    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch):
+    shared = []
+
+    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch, *, prepared_inputs):
+        shared.append(prepared_inputs)
         manifest = json.loads((run_dir / "manifest.json").read_text())
         record = next(
             item for item in manifest["checkpoints"]
@@ -569,18 +598,29 @@ def test_training_saves_only_new_policy_value_risk_highs(
         for key, value in trainer.model.state_dict().items():
             assert torch.equal(value.cpu(), checkpoint["model_state_dict"][key])
         reported.append(epoch)
-        return {"status": "unavailable", "reason": "test fixture"}
+        return {
+            "status": "completed", "plot": f"{epoch}.png", "data": f"{epoch}.json",
+            "traded": {"final_value": 1827885651.34 + epoch, "sharpe": 1.238},
+            "bh": {"final_value": 3240255.93, "sharpe": 0.858},
+            "beat_bh_percent": 50.0,
+        }
 
     monkeypatch.setattr(full_history, "report_full_history", report)
+    monkeypatch.setattr(
+        full_history, "combine_full_history_reports",
+        lambda _run_dir, calibration, development, _config, _run_id, seed, cal_epoch, dev_epoch:
+        combined.append((calibration["data"], development["data"], seed, cal_epoch, dev_epoch)),
+    )
     calibration_scores = iter(
-        [1, 2, 100, 100, 100, 100, 100, 100, 1]
-        if mode in {"resume", "legacy"} else [1, 2, 100, 100, 100, 1]
+        [1, 2, 100, 100, 100, 1, 1] if mode in {"resume", "legacy"}
+        else [1, 2, 100, 100, 100, 1]
     )
     def calibration(*args, **kwargs):
         score = next(calibration_scores)
         return {
             "terminal_account_value": float(score),
-            "sortino_ratio": 1.0, "sharpe_ratio": 1.0,
+            "sortino_ratio": None if mode == "undefined_calibration" else 1.0,
+            "sharpe_ratio": None if mode == "undefined_calibration" else 1.0,
             "portfolio_return": 0.0, "probability_bce": 1.0,
             "selection_coverage": 1.0,
         }
@@ -590,14 +630,12 @@ def test_training_saves_only_new_policy_value_risk_highs(
         "sortino_ratio": 0.5, "execution_data_unavailable": 0,
     }
     values = [
-        (100.0, None), (110.0, 1.1), (110.0, 1.1),
-        (120.0, 0.95 if risk_metric == "sortino" else 0.9),
-        (999.0, None), (130.0, 1.0),
+        (100.0, None), (110.0, 1.0), (100.0, 1.0),
+        (120.0, 1.0), (999.0, None), (130.0, 1.0),
     ]
     if mode in {"resume", "legacy"}:
-        resume_from = 4 if risk_metric == "sortino" else 2
-        values = values[:4] + [None] + values[resume_from:]
-    elif mode == "undefined":
+        values = values[:3] + [None] + values[3:]
+    elif mode == "undefined_development":
         values = [(100.0, None)] * 6
     values_and_risks = iter(values)
     def backtest(*args):
@@ -613,11 +651,13 @@ def test_training_saves_only_new_policy_value_risk_highs(
     monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
     monkeypatch.setattr(evaluation, "progress_policy_backtest", backtest)
 
-    if mode == "undefined":
-        with pytest.raises(experiments.ArtifactError, match="no finite development"):
+    if mode == "undefined_calibration":
+        with pytest.raises(experiments.ArtifactError, match="no checkpoint with a finite calibration score"):
             experiments.train_run(config)
         run_dir = next(config.artifacts.root.iterdir())
-        assert not list((run_dir / "checkpoints").glob("*.pt"))
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert [item["epoch"] for item in manifest["checkpoints"]] == [2, 4, 6]
+        assert not any(item["selected"] for item in manifest["checkpoints"])
         return
     if mode in {"resume", "legacy"}:
         with pytest.raises(KeyboardInterrupt):
@@ -627,9 +667,9 @@ def test_training_saves_only_new_policy_value_risk_highs(
             manifest_path = run_dir / "manifest.json"
             legacy_manifest = json.loads(manifest_path.read_text())
             for record in legacy_manifest["checkpoints"]:
-                record.pop("policy_value_risk_method")
+                record.pop("checkpoint_policy")
             manifest_path.write_text(json.dumps(legacy_manifest))
-            with pytest.raises(experiments.ArtifactError, match="scoring method is incompatible"):
+            with pytest.raises(experiments.ArtifactError, match="selection policy is incompatible"):
                 experiments.train_run(config, resume=run_dir.name)
             assert json.loads(manifest_path.read_text())["software_status"] == "running"
             return
@@ -638,35 +678,48 @@ def test_training_saves_only_new_policy_value_risk_highs(
         output = experiments.train_run(config)
     run_dir = Path(output["artifact_dir"])
     manifest = json.loads((run_dir / "manifest.json").read_text())
+    if mode == "undefined_development":
+        assert [item["epoch"] for item in manifest["checkpoints"]] == [1, 2, 3]
+        assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
+        assert "no checkpoint with a finite development score" in (
+            output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
+        )
+        return
     events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     progress = [item for item in events if item["event"] == "epoch_backtest"]
-    if risk_metric == "sortino":
-        expected_highs = [False, True, False, True, False, True]
-    elif mode == "resume":
-        expected_highs = [False, True, False, False, False, False, False, True]
-    else:
-        expected_highs = [False, True, False, False, False, True]
+    expected_highs = [False, True, False, True, False, True]
     assert [item["new_best_value_risk"] for item in progress] == expected_highs
-    first_score = 110.0 * (np.sqrt(1.1) if risk_metric == "sortino" else 1.1)
-    expected_epochs = [2, 4, 6] if risk_metric == "sortino" else [2, 6]
-    expected_scores = (
-        [first_score, 120.0 * np.sqrt(0.95), 130.0]
-        if risk_metric == "sortino" else [first_score, 130.0]
-    )
+    assert [item["new_best_calibration"] for item in progress] == [
+        True, True, True, False, False, False,
+    ]
+    expected_epochs = [1, 2, 3, 4, 6]
     assert [item["epoch"] for item in manifest["checkpoints"]] == expected_epochs
-    assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == pytest.approx(expected_scores)
-    assert [item["selected"] for item in manifest["checkpoints"]] == (
-        [False, True, False] if risk_metric == "sortino" else [True, False]
-    )
-    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == (
-        4 if risk_metric == "sortino" else 2
-    )
-    assert reported == [4 if risk_metric == "sortino" else 2]
+    assert [item["policy_value_risk"] for item in manifest["checkpoints"]] == [
+        None, 110.0, 100.0, 120.0, 130.0,
+    ]
+    assert [item["selected"] for item in manifest["checkpoints"]] == [
+        False, False, True, False, False,
+    ]
+    assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
+    assert output["metrics"]["seed_metrics"]["0"]["best_development_epoch"] == 6
+    assert reported == [3, 6]
+    assert shared[0] is shared[1]
+    assert combined == [("3.json", "6.json", 0, 3, 6)]
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
-    rows = [line for line in capsys.readouterr().out.splitlines() if line.strip().startswith("0  ")]
-    assert [row[-1] == "x" for row in rows] == expected_highs
+    stdout = capsys.readouterr().out
+    rows = [line for line in stdout.splitlines() if line.strip().startswith("0  ")]
+    assert len(rows) == 6
+    assert rows[2].split()[7] == "100"
+    assert (
+        "full-history exploratory: best devel score: seed=0 epoch=6 "
+        "traded=1,827,885,657 sharpe=1.238 BH=3,240,255 sharpe=0.858 beat_BH=50.0%"
+    ) in stdout
+    assert (
+        "full-history exploratory: best cali score: seed=0 epoch=3 "
+        "traded=1,827,885,654 sharpe=1.238 BH=3,240,255 sharpe=0.858 beat_BH=50.0%"
+    ) in stdout
 
 
 def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:

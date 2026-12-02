@@ -18,6 +18,7 @@ class DataConfig:
     hdf5_path: Path
     symbols_path: Path
     hdf5_key: str = "SP500_Symbols"
+    preprocess_backtest_prices: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,7 @@ DEFAULTS = {
         "hdf5_path": "../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5",
         "symbols_path": "../pyTAAA_data/SP500/symbols/SP500_Symbols.txt",
         "hdf5_key": "SP500_Symbols",
+        "preprocess_backtest_prices": True,
     },
     "strategy": asdict(
         StrategyConfig()
@@ -140,6 +142,7 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "holdout_approved",
         "deterministic",
         "adaptive_threshold_enabled",
+        "preprocess_backtest_prices",
     }:
         if not isinstance(value, bool):
             raise ConfigError(f"{section}.{name} must be boolean")

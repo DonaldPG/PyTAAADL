@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import textwrap
-from typing import Any, TypedDict
+from typing import Any, Mapping, TypedDict
 
 import numpy as np
 
@@ -17,8 +17,186 @@ from .config import ExperimentConfig, config_dict
 from .data import MarketDataError, MarketPanel
 from .environment import AccountingError, PortfolioState, mark_to_market, rebalance
 from .evaluation import _predict_selection
-from .features import build_monthly_decision, monthly_decision_indexes
+from .features import (
+    FEATURE_NAMES, MonthlyDecision, contiguous_history_eligible, monthly_decision_indexes,
+)
 from .training import ReinforceTrainer
+
+
+def _repair_price_history(prices: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
+    values = np.array(prices, dtype=np.float64, copy=True)
+    if values.ndim != 1:
+        raise MarketDataError("report price history must be one-dimensional")
+    if np.any(np.isinf(values)) or np.any(np.isfinite(values) & (values <= 0)):
+        raise MarketDataError("report price history must be positive or missing")
+    counts = {"spikes": 0, "interpolated": 0, "leading_filled": 0}
+    if not values.size or not np.isfinite(values).any():
+        return values, counts
+
+    forward = values[1:] / values[:-1]
+    reverse = values[:-1] / values[1:]
+    score = np.zeros(values.size)
+    # Finite medians preserve reference scoring without letting a gap poison it.
+    for ratios, positions in ((forward, slice(1, None)), (reverse, slice(None, -1))):
+        finite = ratios[np.isfinite(ratios)]
+        if not finite.size:
+            continue
+        changing = finite[finite != 1.0]
+        deviation = (float(np.std(changing)) if changing.size else 0.0) + 1e-5
+        score[positions] += ratios / deviation - np.median(finite / deviation)
+    spikes = np.isfinite(score) & (score > 5.0)
+    values[spikes] = np.nan
+    counts["spikes"] = int(spikes.sum())
+    valid = np.flatnonzero(np.isfinite(values))
+    if not valid.size:
+        return values, counts
+    first, last = int(valid[0]), int(valid[-1])
+    interior = np.flatnonzero(np.isnan(values[first : last + 1])) + first
+    values[interior] = np.interp(interior, valid, values[valid])
+    values[:first] = values[first]
+    counts["interpolated"] = len(interior)
+    counts["leading_filled"] = first
+    return values, counts
+
+
+@dataclass(frozen=True)
+class _PriceCalendar:
+    month_starts: tuple[int, ...]
+    month_ends: frozenset[int]
+    bridges: dict[int, tuple[int, int, int]]
+
+
+def _price_calendar(
+    panel: MarketPanel, decisions: tuple[tuple[int, int], ...],
+) -> _PriceCalendar:
+    ranges: dict[tuple[int, int], tuple[int, int]] = {}
+    starts: list[int] = []
+    ends: set[int] = set()
+    for index, value in enumerate(panel.dates):
+        key = (value.year, value.month)
+        start = ranges.get(key, (index, index))[0]
+        ranges[key] = (start, index + 1)
+        starts.append(start)
+        if index + 1 == len(panel.dates) or (
+            panel.dates[index + 1].year, panel.dates[index + 1].month
+        ) != key:
+            ends.add(index)
+    bridges: dict[int, tuple[int, int, int]] = {}
+    for decision, fill in decisions:
+        value = panel.dates[decision]
+        prior = (value.year - 1, 12) if value.month == 1 else (value.year, value.month - 1)
+        if prior in ranges:
+            start, stop = ranges[prior]
+            # A sparse month's fill can also be the next month's decision.
+            bridges.setdefault(decision, (start, stop, fill))
+            bridges.setdefault(fill, (start, stop, fill))
+    return _PriceCalendar(tuple(starts), frozenset(ends), bridges)
+
+
+class _FallbackEvent(TypedDict):
+    portfolio: str
+    purpose: str
+    valuation_date: str
+    symbol: str
+    source_date: str
+    price: float
+    reason: str
+
+
+@dataclass(frozen=True)
+class _ResolvedPrices:
+    prices: dict[str, float]
+    fallbacks: list[_FallbackEvent]
+    bridged: frozenset[str]
+
+
+def _resolve_prices(
+    panel: MarketPanel, matrix: np.ndarray, index: int,
+    holdings: Mapping[str, float], calendar: _PriceCalendar,
+    *, portfolio: str, purpose: str, allow_bridge: bool = True,
+) -> _ResolvedPrices:
+    prices = dict(zip(panel.symbols, matrix[index], strict=True))
+    columns = {symbol: column for column, symbol in enumerate(panel.symbols)}
+    events: list[_FallbackEvent] = []
+    bridged: set[str] = set()
+    for symbol in holdings:
+        column = columns[symbol]
+        raw = panel.adjusted_close[index, column]
+        missing_raw_month_end = index in calendar.month_ends and (
+            not np.isfinite(raw) or raw <= 0
+        )
+        if np.isfinite(prices[symbol]) and prices[symbol] > 0 and not missing_raw_month_end:
+            continue
+        start, stop = calendar.month_starts[index], index + 1
+        history = panel.adjusted_close[start:stop, column]
+        valid = np.flatnonzero(np.isfinite(history) & (history > 0))
+        reason = "same_month"
+        if not valid.size and allow_bridge and index in calendar.bridges:
+            start, stop, _ = calendar.bridges[index]
+            history = panel.adjusted_close[start:stop, column]
+            valid = np.flatnonzero(np.isfinite(history) & (history > 0))
+            reason = "month_boundary_liquidation"
+        if not valid.size:
+            raise MarketDataError(
+                f"unavailable {portfolio} holding price: {symbol} on {panel.dates[index]} "
+                f"({purpose}; no permitted observed quote)"
+            )
+        source = start + int(valid[-1])
+        price = float(panel.adjusted_close[source, column])
+        prices[symbol] = price
+        if reason == "month_boundary_liquidation":
+            bridged.add(symbol)
+        events.append({
+            "portfolio": portfolio, "purpose": purpose,
+            "valuation_date": panel.dates[index].isoformat(), "symbol": symbol,
+            "source_date": panel.dates[source].isoformat(), "price": price, "reason": reason,
+        })
+    return _ResolvedPrices(prices, events, frozenset(bridged))
+
+
+def _validate_report_quantities(
+    old: Mapping[str, float], new: Mapping[str, float], raw_prices: Mapping[str, float],
+    bridged: set[str], *, portfolio: str, fill_date: date, fractional: bool,
+) -> None:
+    for symbol in bridged:
+        if new.get(symbol, 0) > 0:
+            raise MarketDataError(
+                f"unavailable {portfolio} liquidation: {symbol} retained on {fill_date}"
+            )
+    for symbol, quantity in new.items():
+        previous = old.get(symbol, 0)
+        tolerance = 1e-12 * max(1.0, abs(previous)) if fractional else 0.0
+        if previous == 0 or quantity > previous + tolerance:
+            price = raw_prices.get(symbol, float("nan"))
+            if not np.isfinite(price) or price <= 0:
+                raise MarketDataError(
+                    f"unavailable {portfolio} buy price: {symbol} on {fill_date}"
+                )
+
+
+def _report_price_matrix(
+    panel: MarketPanel, enabled: bool,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    matrix = panel.adjusted_close
+    counts: dict[str, dict[str, int]] = {}
+    if enabled:
+        matrix = np.empty(panel.shape, dtype=np.float64)
+        for column, symbol in enumerate(panel.symbols):
+            matrix[:, column], counts[symbol] = _repair_price_history(
+                panel.adjusted_close[:, column]
+            )
+        matrix.setflags(write=False)
+    metadata = {
+        "enabled": enabled,
+        "algorithm": "finite-median-cleanspikes-interpolate-cleantobeginning-v1",
+        "reference": "DonaldPG/PyTAAA@cb76faf1f238e6a42056bdcc940b2a5b8a9e9fd0",
+        "retrospective_marks": enabled,
+        "quote_histories_persisted": False,
+        "execution_policy": "raw_same_session_with_held_position_fallback",
+        "fallback_source": "raw_observed_quotes",
+        "repair_counts": counts,
+    }
+    return matrix, metadata
 
 
 def _eligible_symbols(
@@ -40,6 +218,84 @@ def _eligible_symbols(
     return tuple(
         symbol for symbol, usable in zip(panel.symbols, valid & ~unusable, strict=True)
         if usable
+    )
+
+
+def _vectorized_monthly_decision(
+    panel: MarketPanel, decision_index: int, lookback: int,
+    eligible: tuple[str, ...],
+) -> MonthlyDecision:
+    if (
+        lookback < 1 or decision_index + 1 >= len(panel.dates)
+        or len(set(eligible)) != len(eligible)
+        or any(symbol not in panel.symbols for symbol in eligible)
+        or not contiguous_history_eligible(panel, decision_index, lookback)
+    ):
+        raise MarketDataError("invalid explicit eligibility for monthly decision")
+    columns = [panel.symbols.index(symbol) for symbol in eligible]
+    start = decision_index - (lookback - 1 + 252)
+    history = np.ascontiguousarray(
+        panel.adjusted_close[start : decision_index + 1][:, columns].T
+    )
+    invalid = ~np.all(np.isfinite(history) & (history > 0), axis=1)
+    if invalid.any():
+        raise MarketDataError(f"invalid feature history for {eligible[int(np.flatnonzero(invalid)[0])]}")
+    windows = np.lib.stride_tricks.sliding_window_view(history, 253, axis=1)
+    tensor = np.empty((len(eligible), lookback, len(FEATURE_NAMES)), dtype=np.float64)
+    for channel, period in enumerate((1, 5, 21, 63, 252)):
+        tensor[:, :, channel] = windows[:, :, -1] / windows[:, :, -period - 1] - 1.0
+    for channel, period in enumerate((21, 63, 252), 5):
+        tensor[:, :, channel] = windows[:, :, -1] / windows[:, :, -period:].mean(axis=-1) - 1.0
+    returns = history[:, 1:] / history[:, :-1] - 1.0
+    volatility = np.lib.stride_tricks.sliding_window_view(returns, 21, axis=1)[:, 231:]
+    tensor[:, :, 8] = volatility.std(axis=-1, ddof=0) * np.sqrt(252.0)
+    if not np.isfinite(tensor).all():
+        raise MarketDataError("non-finite feature generated")
+    return MonthlyDecision(panel.dates[decision_index], panel.dates[decision_index + 1], eligible, tensor)
+
+
+@dataclass
+class _FullHistoryInputs:
+    panel: MarketPanel
+    lookback: int
+    tolerance: float
+    preprocessing_enabled: bool
+    eligible_by_fill: dict[int, tuple[int, tuple[str, ...]]]
+    prices: np.ndarray
+    preprocessing: dict[str, Any]
+    calendar: _PriceCalendar
+    features: np.ndarray
+
+    def decision(self, decision_index: int, eligible: tuple[str, ...]) -> MonthlyDecision:
+        start = decision_index - self.lookback + 1
+        columns = [self.panel.symbols.index(symbol) for symbol in eligible]
+        cached = self.features[start : decision_index + 1][:, columns].transpose(1, 0, 2)
+        if np.isfinite(cached).all():
+            return MonthlyDecision(
+                self.panel.dates[decision_index], self.panel.dates[decision_index + 1],
+                eligible, cached,
+            )
+        decision = _vectorized_monthly_decision(
+            self.panel, decision_index, self.lookback, eligible,
+        )
+        self.features[start : decision_index + 1, columns, :] = decision.feature_tensor.transpose(1, 0, 2)
+        return decision
+
+
+def prepare_full_history_inputs(panel: MarketPanel, config: ExperimentConfig) -> _FullHistoryInputs:
+    decisions = monthly_decision_indexes(panel)
+    eligible = {
+        fill: (decision, _eligible_symbols(
+            panel, decision, config.strategy.lookback_sessions, config.strategy.repeat_return_atol,
+        ))
+        for decision, fill in decisions
+    }
+    prices, metadata = _report_price_matrix(panel, config.data.preprocess_backtest_prices)
+    return _FullHistoryInputs(
+        panel, config.strategy.lookback_sessions, config.strategy.repeat_return_atol,
+        config.data.preprocess_backtest_prices, eligible, prices, metadata,
+        _price_calendar(panel, decisions),
+        np.full((*panel.shape, len(FEATURE_NAMES)), np.nan, dtype=np.float64),
     )
 
 
@@ -114,6 +370,7 @@ def _rebalance_fractional_bh(
 def _plot(
     path: Path, dates: list[date], traded: np.ndarray, bh: np.ndarray,
     config: ExperimentConfig, run_id: str, seed: int, epoch: int, score: float | None,
+    *, development: np.ndarray | None = None, development_epoch: int | None = None,
 ) -> None:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -126,7 +383,15 @@ def _plot(
     plot_bh = bh * scale
     plot_traded = traded * scale
     ax.plot(plot_dates, plot_bh, color="red", label="BH")
-    ax.plot(plot_dates, plot_traded, color="black", label="Traded")
+    ax.plot(
+        plot_dates, plot_traded, color="black",
+        label=f"Best calibration (epoch {epoch})" if development is not None else "Traded",
+    )
+    if development is not None:
+        ax.plot(
+            plot_dates, development * scale, color="blue", linestyle="--",
+            label=f"Best development (epoch {development_epoch})",
+        )
     ax.set_yscale("log")
     ax.set_ylim(7000, 1e10)
     ax.set_ylabel("Account value (normalized to $10,000)")
@@ -137,30 +402,60 @@ def _plot(
         f"Exploratory full-history backtest | run {run_id} | seed {seed} | epoch {epoch}"
         f" | beat_BH {score_label}"
     )
-    if min(plot_traded.min(), plot_bh.min()) < 7000 or max(plot_traded.max(), plot_bh.max()) > 1e10:
+    note = (
+        "Retrospective repaired marks (memory only)"
+        if config.data.preprocess_backtest_prices else "Raw price marks"
+    )
+    ax.text(
+        0.01, 0.98, f"{note}; raw trade quotes; bounded observed holding-price fallback",
+        transform=ax.transAxes, va="top", fontsize=8,
+    )
+    plotted = [plot_traded, plot_bh]
+    if development is not None:
+        plotted.append(development * scale)
+    if min(values.min() for values in plotted) < 7000 or max(values.max() for values in plotted) > 1e10:
         ax.text(0.99, 0.02, "Values outside fixed axis are clipped",
                 transform=ax.transAxes, ha="right", fontsize=8)
     rows = []
-    for years in (15, 10, 5, 3, 2, 1):
+    for years in (20, 15, 10, 5, 3, 2, 1):
         periods = years * 252
         if len(traded) <= periods:
-            rows.append([f"{years}y", "-", "-", "-", "-", "-", "-"])
+            rows.append([f"{years}y"] + ["-"] * (9 if development is not None else 6))
             continue
         t = _risk_metrics(traded[-periods - 1 :])
         b = _risk_metrics(bh[-periods - 1 :])
         t_sharpe = f"{t['sharpe']:.2f}" if t["sharpe"] is not None else "-"
         b_sharpe = f"{b['sharpe']:.2f}" if b["sharpe"] is not None else "-"
-        rows.append([
+        row = [
             f"{years}y",
-            t_sharpe, f"{t['profit']:.1%}", f"{t['average_drawdown']:.1%}",
-            b_sharpe, f"{b['profit']:.1%}", f"{b['average_drawdown']:.1%}",
+            t_sharpe, f"{(1.0 + t['profit']) ** (1.0 / years) - 1.0:.1%}",
+            f"{t['average_drawdown']:.1%}",
+        ]
+        if development is not None:
+            d = _risk_metrics(development[-periods - 1 :])
+            row.extend([
+                f"{d['sharpe']:.2f}" if d["sharpe"] is not None else "-",
+                f"{(1.0 + d['profit']) ** (1.0 / years) - 1.0:.1%}",
+                f"{d['average_drawdown']:.1%}",
+            ])
+        row.extend([
+            b_sharpe, f"{(1.0 + b['profit']) ** (1.0 / years) - 1.0:.1%}",
+            f"{b['average_drawdown']:.1%}",
         ])
+        rows.append(row)
     table_ax = fig.add_axes((0.08, 0.24, 0.84, 0.16))
     table_ax.axis("off")
     table_ax.table(
         cellText=rows,
-        colLabels=["Period", "Traded Sharpe", "Traded profit", "Traded avg DD",
-                   "BH Sharpe", "BH profit", "BH avg DD"],
+        colLabels=(
+            ["Period"] + (
+                ["Cal Sharpe", "Cal annual", "Cal avg DD"]
+                if development is not None
+                else ["Traded Sharpe", "Traded annual", "Traded avg DD"]
+            )
+            + (["Dev Sharpe", "Dev annual", "Dev avg DD"] if development is not None else [])
+            + ["BH Sharpe", "BH annual", "BH avg DD"]
+        ),
         loc="center",
         cellLoc="center",
     )
@@ -171,23 +466,74 @@ def _plot(
     fig.savefig(path, dpi=150)
 
 
+def combine_full_history_reports(
+    run_dir: Path, calibration: dict[str, Any], development: dict[str, Any],
+    config: ExperimentConfig, run_id: str, seed: int,
+    calibration_epoch: int, development_epoch: int,
+) -> None:
+    calibration_path = run_dir / calibration["data"]
+    calibration_data = json.loads(calibration_path.read_text(encoding="utf-8"))
+    development_data = (
+        calibration_data if development["data"] == calibration["data"]
+        else json.loads((run_dir / development["data"]).read_text(encoding="utf-8"))
+    )
+    if (
+        calibration_data["dates"] != development_data["dates"]
+        or calibration_data["bh_values"] != development_data["bh_values"]
+    ):
+        raise MarketDataError("full-history comparison dates or BH values differ")
+    values = np.asarray(calibration_data["traded_values"], dtype=float)
+    dev_values = np.asarray(development_data["traded_values"], dtype=float)
+    bh = np.asarray(calibration_data["bh_values"], dtype=float)
+    if values.shape != dev_values.shape or values.shape != bh.shape:
+        raise MarketDataError("full-history comparison value shapes differ")
+    _plot(
+        run_dir / calibration["plot"],
+        [date.fromisoformat(item) for item in calibration_data["dates"]],
+        values, bh, config, run_id, seed, calibration_epoch,
+        calibration_data["beat_bh_percent"], development=dev_values,
+        development_epoch=development_epoch,
+    )
+    calibration_data["development_comparison"] = {
+        "epoch": development_epoch,
+        "traded_values": development_data["traded_values"],
+        "traded": development_data["traded"],
+        "beat_bh_percent": development_data["beat_bh_percent"],
+        "source_data": development["data"],
+    }
+    atomic_write_json(calibration_path, calibration_data)
+
+
 def report_full_history(
     panel: MarketPanel, config: ExperimentConfig, trainer: ReinforceTrainer,
     run_dir: Path, run_id: str, seed: int, epoch: int,
+    *, prepared_inputs: _FullHistoryInputs | None = None,
 ) -> dict[str, Any]:
-    decisions = monthly_decision_indexes(panel)
-    eligible_by_fill = {
-        fill: (decision, _eligible_symbols(
-            panel, decision, config.strategy.lookback_sessions,
-            config.strategy.repeat_return_atol,
-        ))
-        for decision, fill in decisions
-    }
+    inputs = prepared_inputs or prepare_full_history_inputs(panel, config)
+    if (
+        inputs.panel is not panel or inputs.lookback != config.strategy.lookback_sessions
+        or inputs.tolerance != config.strategy.repeat_return_atol
+        or inputs.preprocessing_enabled != config.data.preprocess_backtest_prices
+    ):
+        raise MarketDataError("shared full-history inputs do not match panel/configuration")
+    eligible_by_fill = inputs.eligible_by_fill
     valid_fills = [fill for fill, (_, eligible) in eligible_by_fill.items() if len(eligible) >= 15]
     if not valid_fills:
         return {"status": "unavailable", "reason": "no month has 15 eligible stocks"}
 
     start = valid_fills[0]
+    report_prices, preprocessing = inputs.prices, inputs.preprocessing
+    calendar = inputs.calendar
+    fallback_events: dict[tuple[str, str, str, str], _FallbackEvent] = {}
+    pending_liquidations: dict[str, set[str]] = {"traded": set(), "bh": set()}
+
+    def record_prices(resolved: _ResolvedPrices, portfolio: str) -> dict[str, float]:
+        pending_liquidations[portfolio].update(resolved.bridged)
+        for event in resolved.fallbacks:
+            key = (portfolio, event["purpose"], event["valuation_date"], event["symbol"])
+            fallback_events[key] = event
+        return resolved.prices
+
     traded = PortfolioState(config.costs.initial_account_value, {}, config.costs.initial_account_value)
     bh_cash = config.costs.initial_account_value
     bh_shares: dict[str, float] = {}
@@ -197,17 +543,18 @@ def report_full_history(
     bh_values = [config.costs.initial_account_value]
     months: list[dict[str, Any]] = []
     for index in range(start, len(panel.dates)):
-        prices = dict(zip(panel.symbols, panel.adjusted_close[index], strict=True))
+        raw_prices = dict(zip(panel.symbols, panel.adjusted_close[index], strict=True))
         if index in eligible_by_fill:
             decision_index, eligible = eligible_by_fill[index]
             decision_date = panel.dates[decision_index]
             fill_date = panel.dates[index]
             if len(eligible) >= 15:
-                decision = build_monthly_decision(
-                    panel, decision_index, config.strategy.lookback_sessions,
-                    eligible_symbols=eligible,
-                )
-                state_at_fill = replace(traded, account_value=mark_to_market(traded, prices))
+                decision = inputs.decision(decision_index, eligible)
+                mark_prices = record_prices(_resolve_prices(
+                    panel, report_prices, index, traded.shares, calendar,
+                    portfolio="traded", purpose="mark",
+                ), "traded")
+                state_at_fill = replace(traded, account_value=mark_to_market(traded, mark_prices))
                 selection = _predict_selection(
                     trainer, panel, config, decision_date, fill_date, eligible,
                     portfolio_state=state_at_fill, prior_turnover=prior_turnover,
@@ -218,20 +565,41 @@ def report_full_history(
                     (), config.strategy.number_stocks,
                     decision_date=decision_date, fill_date=fill_date,
                 )
+            t_prices = record_prices(_resolve_prices(
+                panel, panel.adjusted_close, index, traded.shares, calendar,
+                portfolio="traded", purpose="execution",
+            ), "traded")
+            b_prices = record_prices(_resolve_prices(
+                panel, panel.adjusted_close, index, bh_shares, calendar,
+                portfolio="bh", purpose="execution",
+            ), "bh")
             t_result = rebalance(
-                traded, selection, prices,
+                traded, selection, t_prices,
                 commission_bps=config.costs.commission_bps,
                 slippage_bps=config.costs.slippage_bps,
                 impact_bps=config.costs.impact_bps,
             )
-            bh_cash, bh_shares = _rebalance_fractional_bh(
-                bh_cash, bh_shares, eligible if len(eligible) >= 15 else (), prices,
+            if t_result.status == "EXECUTION_DATA_UNAVAILABLE":
+                raise MarketDataError(f"unavailable execution prices on {fill_date}")
+            next_bh_cash, next_bh_shares = _rebalance_fractional_bh(
+                bh_cash, bh_shares, eligible if len(eligible) >= 15 else (), b_prices,
                 (config.costs.commission_bps + config.costs.slippage_bps
                  + config.costs.impact_bps) / 10000.0,
             )
-            if t_result.status == "EXECUTION_DATA_UNAVAILABLE":
-                raise MarketDataError(f"unavailable execution prices on {fill_date}")
+            _validate_report_quantities(
+                traded.shares, t_result.state.shares, raw_prices,
+                pending_liquidations["traded"], portfolio="traded",
+                fill_date=fill_date, fractional=False,
+            )
+            _validate_report_quantities(
+                bh_shares, next_bh_shares, raw_prices,
+                pending_liquidations["bh"], portfolio="bh",
+                fill_date=fill_date, fractional=True,
+            )
             traded = t_result.state
+            bh_cash, bh_shares = next_bh_cash, next_bh_shares
+            pending_liquidations["traded"].clear()
+            pending_liquidations["bh"].clear()
             prior_turnover = t_result.turnover
             months.append({
                 "decision_date": decision_date.isoformat(), "fill_date": fill_date.isoformat(),
@@ -239,9 +607,17 @@ def report_full_history(
                 "traded_symbols": list(traded.shares),
                 "start_index": len(dates) - 1,
             })
+        t_marks = record_prices(_resolve_prices(
+            panel, report_prices, index, traded.shares, calendar,
+            portfolio="traded", purpose="mark", allow_bridge=index not in eligible_by_fill,
+        ), "traded")
+        b_marks = record_prices(_resolve_prices(
+            panel, report_prices, index, bh_shares, calendar,
+            portfolio="bh", purpose="mark", allow_bridge=index not in eligible_by_fill,
+        ), "bh")
         dates.append(panel.dates[index])
-        traded_values.append(mark_to_market(traded, prices))
-        bh_values.append(_fractional_value(bh_cash, bh_shares, prices))
+        traded_values.append(mark_to_market(traded, t_marks))
+        bh_values.append(_fractional_value(bh_cash, bh_shares, b_marks))
     if len(dates) < 2:
         return {"status": "unavailable", "reason": "fewer than two daily observations"}
     traded_array = np.asarray(traded_values)
@@ -274,6 +650,7 @@ def report_full_history(
         "bh": {**_risk_metrics(bh_array), "final_value": float(bh_array[-1])},
         "beat_bh_points": total_points, "beat_bh_months": compared,
         "beat_bh_percent": score, "months": months,
+        "price_preprocessing": preprocessing, "price_fallbacks": list(fallback_events.values()),
     }
     stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
     _plot(

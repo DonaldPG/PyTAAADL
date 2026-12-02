@@ -12,8 +12,9 @@ import torch
 from pytaaadl_rl import full_history
 from pytaaadl_rl.baselines import lexicographic_top_k
 from pytaaadl_rl.config import load_config
-from pytaaadl_rl.data import MarketPanel
+from pytaaadl_rl.data import MarketDataError, MarketPanel
 from pytaaadl_rl.environment import AccountingError
+from pytaaadl_rl.features import build_monthly_decision
 from pytaaadl_rl.policy import StockSelectionPolicy
 from pytaaadl_rl.training import ReinforceTrainer, TrainingConfig
 
@@ -85,8 +86,99 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
     assert plotted[1][0] == "Traded"
     assert plotted[1][1] == pytest.approx([10_000, 12_000])
     assert "Values outside fixed axis are clipped" in labels
+    assert any("Retrospective repaired marks (memory only)" in label for label in labels)
     assert traded == pytest.approx([250_000, 300_000])
     assert bh == pytest.approx([250_000, 125_000])
+
+
+def test_comparison_plot_displays_annualized_model_returns_and_20_year_metrics(
+    tmp_path, monkeypatch,
+):
+    from matplotlib.axes import Axes
+
+    original_table = Axes.table
+    tables = []
+    labels = []
+    original_plot = Axes.plot
+
+    def capture_table(ax, *args, **kwargs):
+        tables.append((kwargs["colLabels"], kwargs["cellText"]))
+        return original_table(ax, *args, **kwargs)
+
+    def capture_plot(ax, *args, **kwargs):
+        labels.append(kwargs["label"])
+        return original_plot(ax, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "table", capture_table)
+    monkeypatch.setattr(Axes, "plot", capture_plot)
+    count = 20 * 252
+    dates = [d.date() for d in pd.bdate_range("2000-01-03", periods=count + 1)]
+    elapsed_years = np.arange(count + 1) / 252
+    calibration = 100_000 * 1.10 ** elapsed_years
+    development = 100_000 * 1.05 ** elapsed_years
+    bh = 100_000 * 1.02 ** elapsed_years
+    full_history._plot(
+        tmp_path / "comparison.png", dates, calibration, bh,
+        load_config(), "fixture", 0, 2, 50.0,
+        development=development, development_epoch=69,
+    )
+    assert labels == ["BH", "Best calibration (epoch 2)", "Best development (epoch 69)"]
+    headers, rows = tables[0]
+    assert headers == [
+        "Period", "Cal Sharpe", "Cal annual", "Cal avg DD",
+        "Dev Sharpe", "Dev annual", "Dev avg DD",
+        "BH Sharpe", "BH annual", "BH avg DD",
+    ]
+    assert rows[0][0] == "20y"
+    assert rows[0][2] == "10.0%"
+    assert rows[0][5] == "5.0%"
+    assert rows[0][8] == "2.0%"
+    assert (tmp_path / "comparison.png").read_bytes().startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize("same_epoch", [False, True])
+def test_combined_report_keeps_both_histories_and_one_benchmark(
+    tmp_path, monkeypatch, same_epoch,
+):
+    data = {
+        "dates": ["2020-01-02", "2020-01-03"],
+        "traded_values": [100.0, 110.0], "bh_values": [100.0, 105.0],
+        "traded": {"final_value": 110.0}, "beat_bh_percent": 50.0,
+    }
+    (tmp_path / "cal.json").write_text(json.dumps(data))
+    dev_data = {**data, "traded_values": [100.0, 120.0], "traded": {"final_value": 120.0}}
+    (tmp_path / "dev.json").write_text(json.dumps(dev_data))
+    plotted = []
+    monkeypatch.setattr(full_history, "_plot", lambda *args, **kwargs: plotted.append((args, kwargs)))
+    cal = {"data": "cal.json", "plot": "comparison.png"}
+    dev = cal if same_epoch else {"data": "dev.json", "plot": "dev.png"}
+    epoch = 2 if same_epoch else 69
+    full_history.combine_full_history_reports(
+        tmp_path, cal, dev, load_config(), "fixture", 0, 2, epoch,
+    )
+    result = json.loads((tmp_path / "cal.json").read_text())
+    assert result["development_comparison"]["epoch"] == epoch
+    assert result["development_comparison"]["traded_values"] == (
+        data["traded_values"] if same_epoch else dev_data["traded_values"]
+    )
+    np.testing.assert_array_equal(plotted[0][1]["development"], result["development_comparison"]["traded_values"])
+    np.testing.assert_array_equal(plotted[0][0][3], data["bh_values"])
+
+
+def test_combined_report_rejects_mismatched_benchmark(tmp_path):
+    common = {
+        "dates": ["2020-01-02", "2020-01-03"],
+        "traded_values": [100.0, 110.0], "traded": {"final_value": 110.0},
+        "beat_bh_percent": 50.0,
+    }
+    (tmp_path / "cal.json").write_text(json.dumps({**common, "bh_values": [100, 105]}))
+    (tmp_path / "dev.json").write_text(json.dumps({**common, "bh_values": [100, 106]}))
+    with pytest.raises(MarketDataError, match="BH values differ"):
+        full_history.combine_full_history_reports(
+            tmp_path, {"data": "cal.json", "plot": "plot.png"},
+            {"data": "dev.json"}, load_config(), "fixture", 0, 2, 69,
+        )
+    assert not (tmp_path / "plot.png").exists()
 
 
 def test_full_history_report_backtests_plots_and_scores(tmp_path, history_panel, monkeypatch):
@@ -206,3 +298,435 @@ def test_no_eligible_month_returns_explicit_status(tmp_path, synthetic_panel):
     assert result == {
         "status": "unavailable", "reason": "no month has 15 eligible stocks"
     }
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize(("prices", "expected"), [
+    ([np.nan, 10, np.nan, 12, np.nan], [10, 10, 11, 12, np.nan]),
+    ([np.nan, 10, np.nan], [10, 10, np.nan]),
+    ([np.nan, np.nan], [np.nan, np.nan]),
+    ([10, 10, 10], [10, 10, 10]),
+    ([], []),
+])
+def test_price_repairs_preserve_boundaries_shape_and_source(prices, expected):
+    source = np.array(prices, dtype=float)
+    before = source.copy()
+    result, _ = full_history._repair_price_history(source)
+    np.testing.assert_allclose(result, expected, equal_nan=True)
+    np.testing.assert_array_equal(source, before)
+    assert result.shape == source.shape
+    assert not np.shares_memory(result, source)
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("with_gap", [False, True])
+def test_despiking_keeps_gaps_from_poisoning_the_score(with_gap):
+    expected = 100.0 + np.arange(100) * 0.1
+    source = expected.copy()
+    source[50] = 1050.0
+    if with_gap:
+        source[20] = np.nan
+    result, counts = full_history._repair_price_history(source)
+    np.testing.assert_allclose(result, expected)
+    assert counts["spikes"] == 1
+    assert counts["interpolated"] == (2 if with_gap else 1)
+
+
+@pytest.mark.parametrize("value", [0, -1, np.inf])
+def test_price_repairs_reject_invalid_observations(value):
+    with pytest.raises(MarketDataError, match="positive or missing"):
+        full_history._repair_price_history(np.array([10, value, np.nan]))
+
+
+def _quote_panel(tmp_path, dates, quotes):
+    return MarketPanel(
+        tuple(date.fromisoformat(d) for d in dates), ("A",),
+        np.array(quotes, dtype=float)[:, None], tmp_path / "synthetic", "synthetic",
+    )
+
+
+def test_resolver_uses_observed_month_end_not_future_interpolation(tmp_path):
+    panel = _quote_panel(
+        tmp_path, ["2024-01-05", "2024-01-30", "2024-01-31", "2024-02-01"],
+        [10, np.nan, np.nan, 40],
+    )
+    repaired = np.array([10, 20, 30, 40], dtype=float)[:, None]
+    calendar = full_history._price_calendar(panel, ())
+    daily = full_history._resolve_prices(
+        panel, repaired, 1, {"A": 1}, calendar, portfolio="traded", purpose="mark",
+    )
+    assert daily.prices["A"] == 20
+    assert daily.fallbacks == []
+    end = full_history._resolve_prices(
+        panel, repaired, 2, {"A": 1}, calendar, portfolio="traded", purpose="mark",
+    )
+    assert end.prices["A"] == 10
+    assert end.fallbacks[0]["source_date"] == "2024-01-05"
+    final = replace(panel, dates=panel.dates[:2], adjusted_close=panel.adjusted_close[:2])
+    partial = full_history._resolve_prices(
+        final, repaired[:2], 1, {"A": 1}, full_history._price_calendar(final, ()),
+        portfolio="bh", purpose="mark",
+    )
+    assert partial.prices["A"] == 10
+
+
+def test_bridge_is_limited_to_paired_indexes_across_year_boundary(tmp_path):
+    panel = _quote_panel(
+        tmp_path, ["2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04"],
+        [10, np.nan, np.nan, np.nan],
+    )
+    calendar = full_history._price_calendar(panel, ((1, 2),))
+    for index in (1, 2):
+        resolved = full_history._resolve_prices(
+            panel, panel.adjusted_close, index, {"A": 1}, calendar,
+            portfolio="bh", purpose="mark",
+        )
+        assert resolved.prices["A"] == 10
+        assert resolved.bridged == {"A"}
+        assert resolved.fallbacks[0]["source_date"] == "2023-12-29"
+    for index, allow in ((2, False), (3, True)):
+        with pytest.raises(MarketDataError, match="no permitted observed quote"):
+            full_history._resolve_prices(
+                panel, panel.adjusted_close, index, {"A": 1}, calendar,
+                portfolio="bh", purpose="mark", allow_bridge=allow,
+            )
+
+
+def test_one_session_month_bridge_uses_decision_month_anchor(tmp_path):
+    panel = _quote_panel(
+        tmp_path, ["2024-01-31", "2024-02-29", "2024-03-01", "2024-03-04"],
+        [10, np.nan, np.nan, np.nan],
+    )
+    calendar = full_history._price_calendar(panel, ((1, 2), (2, 3)))
+    bridged = full_history._resolve_prices(
+        panel, panel.adjusted_close, 2, {"A": 1}, calendar,
+        portfolio="traded", purpose="execution",
+    )
+    assert bridged.fallbacks[0]["source_date"] == "2024-01-31"
+    with pytest.raises(MarketDataError, match="no permitted observed quote"):
+        full_history._resolve_prices(
+            panel, panel.adjusted_close, 3, {"A": 1}, calendar,
+            portfolio="traded", purpose="execution",
+        )
+
+
+def test_resolver_never_uses_a_future_or_arbitrary_older_month_quote(tmp_path):
+    panel = _quote_panel(
+        tmp_path, ["2023-11-30", "2024-01-02", "2024-01-03", "2024-01-04"],
+        [10, np.nan, np.nan, 40],
+    )
+    calendar = full_history._price_calendar(panel, ((1, 2),))
+    with pytest.raises(MarketDataError, match="no permitted observed quote"):
+        full_history._resolve_prices(
+            panel, panel.adjusted_close, 1, {"A": 1}, calendar,
+            portfolio="traded", purpose="execution",
+        )
+    resolved = full_history._resolve_prices(
+        panel, panel.adjusted_close, 1, {}, calendar,
+        portfolio="traded", purpose="execution",
+    )
+    assert np.isnan(resolved.prices["A"])
+    assert not resolved.fallbacks
+
+
+@pytest.mark.parametrize("fractional", [False, True])
+def test_quantity_guards_allow_same_month_sells_but_not_stale_buys(fractional):
+    guard = full_history._validate_report_quantities
+    kwargs = {"portfolio": "bh" if fractional else "traded", "fill_date": date(2024, 1, 3), "fractional": fractional}
+    guard({"A": 10}, {"A": 9}, {"A": np.nan}, set(), **kwargs)
+    guard({"A": 10}, {"A": 10}, {"A": np.nan}, set(), **kwargs)
+    with pytest.raises(MarketDataError, match="buy price: A"):
+        guard({"A": 10}, {"A": 11}, {"A": np.nan}, set(), **kwargs)
+    with pytest.raises(MarketDataError, match="buy price: A"):
+        guard({}, {"A": 1e-15}, {"A": np.nan}, set(), **kwargs)
+    with pytest.raises(MarketDataError, match="liquidation: A retained"):
+        guard({"A": 10}, {"A": 1}, {"A": 10}, {"A"}, **kwargs)
+    guard({"A": 10}, {}, {"A": np.nan}, {"A"}, **kwargs)
+
+
+def test_fractional_quantity_guard_distinguishes_roundoff_from_an_increase():
+    kwargs = {"portfolio": "bh", "fill_date": date(2024, 1, 3), "fractional": True}
+    full_history._validate_report_quantities(
+        {"A": 10}, {"A": 10 + 5e-12}, {"A": np.nan}, set(), **kwargs,
+    )
+    with pytest.raises(MarketDataError, match="buy price: A"):
+        full_history._validate_report_quantities(
+            {"A": 10}, {"A": 10 + 2e-11}, {"A": np.nan}, set(), **kwargs,
+        )
+
+
+@pytest.fixture
+def liquidation_panel(tmp_path):
+    warmup = tuple(d.date() for d in pd.bdate_range(end="2023-12-29", periods=254))
+    dates = warmup + tuple(date.fromisoformat(d) for d in (
+        "2024-01-02", "2024-01-03", "2024-01-10", "2024-01-30", "2024-01-31",
+        "2024-02-01", "2024-02-02", "2024-02-05", "2024-02-06",
+    ))
+    symbols = tuple(f"S{i:02d}" for i in range(17))
+    prices = 80.0 + np.arange(17)[None, :] + np.arange(len(dates))[:, None] * 0.2
+    prices[:, 0] = 74.5 + np.arange(len(dates)) * 0.1
+    prices[256, 0] = 110.0
+    prices[257:261, 0] = np.nan
+    prices[261:, 0] = [120.0, 121.0]
+    return MarketPanel(dates, symbols, prices, tmp_path / "synthetic", "synthetic")
+
+
+def _report_config(preprocess=True):
+    config = load_config()
+    return replace(
+        config, data=replace(config.data, preprocess_backtest_prices=preprocess),
+        strategy=replace(config.strategy, lookback_sessions=2, number_stocks=2),
+        costs=replace(config.costs, commission_bps=0, slippage_bps=0, impact_bps=0),
+    )
+
+
+@pytest.mark.parametrize("preprocess", [False, True])
+def test_both_portfolios_use_month_end_quote_then_liquidate_without_hdf_writes(
+    tmp_path, liquidation_panel, monkeypatch, preprocess,
+):
+    source = tmp_path / "prices.h5"
+    liquidation_panel.frame().to_hdf(source, key="SP500_Symbols")
+    before_hdf = source.read_bytes()
+    panel = MarketPanel.from_hdf5(source)
+    before_prices = panel.adjusted_close.copy()
+    seen = []
+    fills = []
+    plotted = []
+    original_rebalance = full_history.rebalance
+    original_plot = full_history._plot
+
+    def select(_trainer, raw_panel, _config, decision_date, fill_date, eligible, **kwargs):
+        assert raw_panel is panel
+        decision_index = panel.dates.index(decision_date)
+        expected = build_monthly_decision(
+            panel, decision_index, 2, eligible_symbols=eligible,
+        )
+        np.testing.assert_array_equal(
+            kwargs["prepared_decision"].feature_tensor, expected.feature_tensor,
+        )
+        seen.append((decision_date, eligible, kwargs["portfolio_state"].account_value))
+        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+
+    def capture_fill(state, selection, prices, **kwargs):
+        result = original_rebalance(state, selection, prices, **kwargs)
+        fills.append(result)
+        return result
+
+    def capture_plot(path, dates, traded, bh, *args):
+        plotted.append((traded.copy(), bh.copy()))
+        original_plot(path, dates, traded, bh, *args)
+
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    monkeypatch.setattr(full_history, "rebalance", capture_fill)
+    monkeypatch.setattr(full_history, "_plot", capture_plot)
+    result = full_history.report_full_history(
+        panel, _report_config(preprocess), None, tmp_path, "fixture", 0, 1,
+    )
+    report = json.loads((tmp_path / result["data"]).read_text())
+    assert fills[0].fills["S00"] == 100.0
+    assert fills[0].state.shares["S00"] == 500
+    assert fills[1].fills["S00"] == 110.0
+    assert "S00" not in fills[1].state.shares
+    assert "S00" in seen[0][1] and "S00" not in seen[1][1]
+    assert report["months"][1]["bh_holdings"] == 16
+    month_end = report["dates"].index("2024-01-31")
+    state = fills[0].state
+    expected_traded = state.cash + 500 * 110 + state.shares["S01"] * panel.adjusted_close[258, 1]
+    assert report["traded_values"][month_end] == pytest.approx(expected_traded)
+    bh_shares = 100_000 / 17 / panel.adjusted_close[255]
+    assert report["bh_values"][month_end] == pytest.approx(
+        bh_shares[0] * 110 + np.dot(bh_shares[1:], panel.adjusted_close[258, 1:])
+    )
+    assert report["price_preprocessing"]["enabled"] is preprocess
+    for portfolio in ("traded", "bh"):
+        events = [e for e in report["price_fallbacks"] if e["portfolio"] == portfolio]
+        assert any(
+            e["valuation_date"] == "2024-01-31" and e["source_date"] == "2024-01-10"
+            and e["price"] == 110 and e["reason"] == "same_month" for e in events
+        )
+        assert any(
+            e["valuation_date"] == "2024-02-02" and e["purpose"] == "execution"
+            and e["source_date"] == "2024-01-10"
+            and e["reason"] == "month_boundary_liquidation" for e in events
+        )
+        if not preprocess:
+            assert any(
+                e["valuation_date"] == "2024-02-01" and e["purpose"] == "mark"
+                and e["reason"] == "month_boundary_liquidation" for e in events
+            )
+    np.testing.assert_array_equal(plotted[0][0], report["traded_values"])
+    np.testing.assert_array_equal(plotted[0][1], report["bh_values"])
+    np.testing.assert_array_equal(panel.adjusted_close, before_prices)
+    assert panel.adjusted_close.flags.writeable is False
+    assert source.read_bytes() == before_hdf
+    assert not {"adjusted_close", "repaired_prices", "quote_history"} & report.keys()
+    assert (tmp_path / result["plot"]).read_bytes().startswith(b"\x89PNG")
+
+
+@pytest.mark.parametrize("column", [0, 16])
+def test_repaired_fill_never_authorizes_new_traded_or_bh_purchase(
+    tmp_path, liquidation_panel, monkeypatch, column,
+):
+    prices = liquidation_panel.adjusted_close.copy()
+    prices[255, column] = np.nan
+    panel = replace(liquidation_panel, adjusted_close=prices)
+    repaired, _ = full_history._report_price_matrix(panel, True)
+    assert np.isfinite(repaired[255, column])
+
+    def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    with pytest.raises(MarketDataError, match="execution price"):
+        full_history.report_full_history(panel, _report_config(), None, tmp_path, "fixture", 0, 1)
+    assert not list(tmp_path.glob("full-history*"))
+
+
+def test_raw_observed_fill_remains_executable_when_despiking_flags_it(
+    tmp_path, liquidation_panel, monkeypatch,
+):
+    prices = liquidation_panel.adjusted_close.copy()
+    prices[255, 0] = 1000.0
+    panel = replace(liquidation_panel, adjusted_close=prices)
+    repaired, metadata = full_history._report_price_matrix(panel, True)
+    assert repaired[255, 0] != 1000.0
+    assert metadata["repair_counts"]["S00"]["spikes"] > 0
+    fills = []
+    original = full_history.rebalance
+
+    def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+
+    def capture(state, selection, quotes, **kwargs):
+        result = original(state, selection, quotes, **kwargs)
+        fills.append(result)
+        return result
+
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    monkeypatch.setattr(full_history, "rebalance", capture)
+    result = full_history.report_full_history(panel, _report_config(), None, tmp_path, "fixture", 0, 1)
+    assert result["status"] == "completed"
+    assert fills[0].fills["S00"] == 1000.0
+    assert fills[0].state.shares["S00"] == 50
+
+
+def test_report_rejects_retention_after_a_provisional_boundary_mark(
+    tmp_path, liquidation_panel, monkeypatch,
+):
+    def retain(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        return lexicographic_top_k(
+            ("S00", "S01"), 2, decision_date=decision_date, fill_date=fill_date,
+        )
+
+    monkeypatch.setattr(full_history, "_predict_selection", retain)
+    with pytest.raises(MarketDataError, match="liquidation: S00 retained"):
+        full_history.report_full_history(
+            liquidation_panel, _report_config(False), None, tmp_path, "fixture", 0, 1,
+        )
+    assert not list(tmp_path.glob("full-history*"))
+
+
+def test_clean_report_is_identical_with_preprocessing_enabled_or_disabled(
+    tmp_path, history_panel, monkeypatch,
+):
+    time = np.arange(len(history_panel.dates))[:, None]
+    panel = replace(
+        history_panel, adjusted_close=20 * np.exp(time * np.linspace(0.0001, 0.001, 17)[None, :]),
+    )
+
+    def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    reports = []
+    for seed, enabled in enumerate((False, True)):
+        result = full_history.report_full_history(panel, _report_config(enabled), None, tmp_path, "fixture", seed, 1)
+        reports.append(json.loads((tmp_path / result["data"]).read_text()))
+    for key in ("dates", "traded_values", "bh_values", "traded", "bh", "beat_bh_percent", "months"):
+        assert reports[0][key] == reports[1][key]
+    assert not reports[0]["price_fallbacks"] and not reports[1]["price_fallbacks"]
+    assert all(not any(counts.values()) for counts in reports[1]["price_preprocessing"]["repair_counts"].values())
+
+
+@pytest.mark.parametrize("lookback", [1, 2, 21, 252])
+@pytest.mark.parametrize("kind", ["random", "constant", "scaled"])
+def test_vectorized_monthly_features_match_scalar_exact_windows(tmp_path, lookback, kind):
+    rng = np.random.default_rng(31)
+    count = 252 + lookback + 1
+    prices = 100 * np.exp(np.cumsum(rng.normal(0.0002, 0.01, (count, 4)), axis=0))
+    if kind == "constant":
+        prices[:] = 100
+    elif kind == "scaled":
+        prices *= np.array([1e-6, 1, 1000, 1e6])[None, :]
+    panel = MarketPanel(
+        tuple(d.date() for d in pd.bdate_range("2019-01-01", periods=count)),
+        ("A", "B", "C", "D"), prices, tmp_path / "synthetic", "synthetic",
+    )
+    index = 252 + lookback - 1
+    for eligible in (("D", "A", "C"), (), panel.symbols):
+        before = build_monthly_decision(panel, index, lookback, eligible_symbols=eligible)
+        after = full_history._vectorized_monthly_decision(panel, index, lookback, eligible)
+        assert before.eligible_symbols == after.eligible_symbols
+        assert before.decision_date == after.decision_date
+        assert before.fill_date == after.fill_date
+        assert after.feature_tensor.shape == (len(eligible), lookback, 9)
+        assert after.feature_tensor.dtype == np.float64
+        np.testing.assert_allclose(after.feature_tensor, before.feature_tensor, rtol=1e-12, atol=1e-12)
+    future = prices.copy()
+    future[index + 1:] *= 100
+    changed = replace(panel, adjusted_close=future)
+    np.testing.assert_array_equal(
+        full_history._vectorized_monthly_decision(panel, index, lookback, panel.symbols).feature_tensor,
+        full_history._vectorized_monthly_decision(changed, index, lookback, panel.symbols).feature_tensor,
+    )
+
+
+def test_vectorized_builder_rejects_invalid_history_and_warmup(history_panel):
+    matrix = history_panel.adjusted_close.copy()
+    matrix[20, 0] = np.nan
+    panel = replace(history_panel, adjusted_close=matrix)
+    with pytest.raises(MarketDataError, match="invalid feature history"):
+        full_history._vectorized_monthly_decision(panel, 503, 252, ("S00",))
+    for index, eligible in ((502, ("S00",)), (503, ("S00", "S00")), (503, ("MISSING",))):
+        with pytest.raises(MarketDataError, match="invalid explicit eligibility"):
+            full_history._vectorized_monthly_decision(panel, index, 252, eligible)
+    full_history._vectorized_monthly_decision(panel, 503, 252, ("S01",))
+
+
+def test_shared_inputs_reuse_daily_features_without_caching_portfolio_state(
+    tmp_path, history_panel, monkeypatch,
+):
+    config = _report_config()
+    inputs = full_history.prepare_full_history_inputs(history_panel, config)
+    calls = []
+    original = full_history._vectorized_monthly_decision
+
+    def capture(*args):
+        calls.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(full_history, "_vectorized_monthly_decision", capture)
+
+    def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    first = full_history.report_full_history(
+        history_panel, config, None, tmp_path, "fixture", 0, 2, prepared_inputs=inputs,
+    )
+    first_calls = len(calls)
+    assert first_calls > 0
+    second = full_history.report_full_history(
+        history_panel, config, None, tmp_path, "fixture", 0, 69, prepared_inputs=inputs,
+    )
+    assert len(calls) == first_calls
+    a = json.loads((tmp_path / first["data"]).read_text())
+    b = json.loads((tmp_path / second["data"]).read_text())
+    assert a["traded_values"] == b["traded_values"]
+    assert a["bh_values"] == b["bh_values"]
+    assert inputs.features.shape == (*history_panel.shape, 9)
+    with pytest.raises(MarketDataError, match="do not match"):
+        full_history.report_full_history(
+            history_panel, _report_config(False), None, tmp_path, "fixture", 0, 1,
+            prepared_inputs=inputs,
+        )

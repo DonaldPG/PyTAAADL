@@ -2,6 +2,7 @@
 hdf5_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
 symbols_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
 hdf5_key = "SP500_Symbols"
+preprocess_backtest_prices = true
 
 [strategy]
 lookback_sessions = 252

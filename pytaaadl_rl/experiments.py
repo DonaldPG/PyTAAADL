@@ -43,6 +43,7 @@ from .training import (
 )
 
 SORTINO_SCORE_METHOD = "value_times_signed_sqrt_sortino_v1"
+CHECKPOINT_POLICY = "development_or_calibration_high_v1"
 
 
 def complete_years(panel: MarketPanel) -> tuple[int, ...]:
@@ -384,8 +385,10 @@ def _training_table_header(*, epochs: int, risk_metric: str) -> str:
         f"{'seed':>4}  {'epoch':>{width}}  {'development_year':>16}  "
         f"{'policy_value':>13}  {f'policy_{risk_metric}':>13}  "
         f"{'basket_value':>13}  {f'basket_{risk_metric}':>13}  "
+        f"{'calibration_score':>17}  "
         f"{'unavailable_fills':>17}  {'beat_basket':>11}  "
-        f"{f'new_high_{risk_metric}':>16}  {'new_best_value_risk':>19}"
+        f"{f'new_high_{risk_metric}':>16}  {'new_best_value_risk':>19}  "
+        f"{'new_best_calibration':>20}"
     )
 
 
@@ -401,6 +404,8 @@ def _training_table_row(
     new_high_risk: bool,
     new_best_value_risk: bool,
     risk_metric: str,
+    calibration_value: float | None = None,
+    new_best_calibration: bool = False,
 ) -> str:
     width = max(len(str(epochs)), 5)
     unavailable = (
@@ -413,9 +418,11 @@ def _training_table_row(
         f"{_format_optional_float(policy_metrics[f'{risk_metric}_ratio']):>13}  "
         f"{_format_account_value(benchmark_metrics['terminal_account_value']):>13}  "
         f"{_format_optional_float(benchmark_metrics[f'{risk_metric}_ratio']):>13}  "
+        f"{_format_account_value(calibration_value) if calibration_value is not None else '-':>17}  "
         f"{unavailable:>17}  {'x' if beat_basket else '':>11}  "
         f"{'x' if new_high_risk else '':>16}  "
-        f"{'x' if new_best_value_risk else '':>19}"
+        f"{'x' if new_best_value_risk else '':>19}  "
+        f"{'x' if new_best_calibration else '':>20}"
     )
 
 
@@ -526,6 +533,13 @@ def train_run(
     if run_dir != config.artifacts.root / manifest.run_id:
         raise ArtifactError("run path escaped artifact root")
     with run_lock(run_dir, recover_stale=recover_lock):
+        if resume and any(
+            record.get("checkpoint_policy") != CHECKPOINT_POLICY
+            for record in manifest.checkpoints
+        ):
+            raise ArtifactError(
+                "checkpoint selection policy is incompatible; start a new run"
+            )
         if config.training.risk_metric == "sortino" and any(
             record.get("policy_value_risk_method") != SORTINO_SCORE_METHOD
             for record in manifest.checkpoints
@@ -580,7 +594,9 @@ def train_run(
             )
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
             from .environment import AccountingError
-            from .full_history import report_full_history
+            from .full_history import (
+                combine_full_history_reports, prepare_full_history_inputs, report_full_history,
+            )
 
             print(
                 f"train: preparing inference comparison for development year {validation_year}",
@@ -648,16 +664,18 @@ def train_run(
                     if seed_records
                     else None
                 )
-                if latest_record is not None and latest_record.get("policy_value_risk") is None:
-                    raise ArtifactError(
-                        f"seed {seed} checkpoint is missing its development policy value "
-                        "* risk score; cannot safely resume"
-                    )
+                development_records = [
+                    record for record in seed_records
+                    if record.get("policy_value_risk") is not None
+                    and math.isfinite(float(record["policy_value_risk"]))
+                ]
+                best_development_record = max(
+                    development_records, key=lambda record: record["policy_value_risk"],
+                    default=None,
+                )
                 best_value_risk = (
-                    float(latest_record["policy_value_risk"])
-                    if latest_record is not None
-                    and latest_record.get("policy_value_risk") is not None
-                    else None
+                    float(best_development_record["policy_value_risk"])
+                    if best_development_record is not None else None
                 )
                 current_threshold = float(
                     (latest_record or {}).get(
@@ -769,7 +787,7 @@ def train_run(
                         and math.isfinite(value_risk)
                         and (best_value_risk is None or value_risk > best_value_risk)
                     )
-                    selected = new_best_value_risk and (
+                    selected = math.isfinite(calibration_score[0]) and (
                         best_score is None or calibration_score > best_score
                     )
                     beat_basket = (
@@ -791,7 +809,7 @@ def train_run(
                         epochs_since_high=threshold_epochs_since_high,
                         config=config,
                     )
-                    if new_best_value_risk:
+                    if new_best_value_risk or selected:
                         checkpoint = trainer.checkpoint()
                         checkpoint.update(
                             {
@@ -824,6 +842,7 @@ def train_run(
                             "seed": seed,
                             "sha256": checkpoint_hash,
                             "selected": selected,
+                            "checkpoint_policy": CHECKPOINT_POLICY,
                             "calibration": calibration_metrics,
                             "training_metrics": {
                                 "loss": float(last_loss.loss),
@@ -847,7 +866,9 @@ def train_run(
                                 record["selected"] = False
                             best_score = calibration_score
                             best_record = checkpoint_record
-                        best_value_risk = value_risk
+                        if new_best_value_risk:
+                            best_value_risk = value_risk
+                            best_development_record = checkpoint_record
                         manifest.checkpoints.append(checkpoint_record)
                         seed_records.append(checkpoint_record)
                         save_manifest(run_dir, manifest)
@@ -887,6 +908,8 @@ def train_run(
                         "beat_basket": beat_basket,
                         "new_high_risk": new_high_risk,
                         "new_best_value_risk": new_best_value_risk,
+                        "new_best_calibration": selected,
+                        "calibration_score": calibration_score[0] if math.isfinite(calibration_score[0]) else None,
                         "policy_value_risk": value_risk,
                         "threshold_percent": current_threshold,
                     }
@@ -902,6 +925,8 @@ def train_run(
                         new_high_risk=new_high_risk,
                         new_best_value_risk=new_best_value_risk,
                         risk_metric=config.training.risk_metric,
+                        calibration_value=calibration_score[0] if math.isfinite(calibration_score[0]) else None,
+                        new_best_calibration=selected,
                     )
                     print(row, flush=True)
                     if next_threshold != current_threshold:
@@ -941,12 +966,15 @@ def train_run(
                         calibration = threshold_training[calibration_start:]
                 if best_record is None:
                     raise ArtifactError(
-                        f"seed {seed} has no checkpoint: no finite development "
-                        f"policy value * {config.training.risk_metric} score"
+                        f"seed {seed} has no checkpoint with a finite calibration score"
                     )
                 selected_training = dict(best_record.get("training_metrics", {}))
                 seed_metrics[str(seed)] = {
                     "selected_epoch": int(best_record["epoch"]),
+                    "best_development_epoch": (
+                        int(best_development_record["epoch"])
+                        if best_development_record is not None else None
+                    ),
                     "final_loss": float(selected_training.get(
                         "loss", 0.0
                     )),
@@ -961,31 +989,67 @@ def train_run(
                     "calibration": best_record["calibration"],
                 }
                 history: dict[str, Any]
+                development_history: dict[str, Any] | None = None
+                shared_inputs = None
                 try:
                     selected_path = run_dir / str(best_record["path"])
                     if file_sha256(selected_path) != best_record["sha256"]:
                         raise ArtifactError("selected checkpoint hash mismatch")
                     trainer.load_checkpoint(_load_checkpoint(selected_path), inference_only=True)
+                    shared_inputs = prepare_full_history_inputs(panel, config)
                     history = report_full_history(
                         panel, config, trainer, run_dir, manifest.run_id,
-                        seed, int(best_record["epoch"]),
+                        seed, int(best_record["epoch"]), prepared_inputs=shared_inputs,
                     )
+                    if history["status"] == "completed":
+                        if best_development_record is None:
+                            raise MarketDataError(
+                                f"seed {seed} has no checkpoint with a finite development score"
+                            )
+                        development_epoch = int(best_development_record["epoch"])
+                        if development_epoch == int(best_record["epoch"]):
+                            development_history = history
+                        else:
+                            development_path = run_dir / str(best_development_record["path"])
+                            if file_sha256(development_path) != best_development_record["sha256"]:
+                                raise ArtifactError("development checkpoint hash mismatch")
+                            trainer.load_checkpoint(_load_checkpoint(development_path), inference_only=True)
+                            development_history = report_full_history(
+                                panel, config, trainer, run_dir, manifest.run_id,
+                                seed, development_epoch, prepared_inputs=shared_inputs,
+                            )
+                        if development_history["status"] != "completed":
+                            raise MarketDataError(
+                                f"development full-history report unavailable: {development_history['reason']}"
+                            )
+                        combine_full_history_reports(
+                            run_dir, history, development_history, config, manifest.run_id,
+                            seed, int(best_record["epoch"]), development_epoch,
+                        )
                 except (AccountingError, MarketDataError, OSError) as exc:
                     history = {"status": "unavailable", "reason": str(exc)}
+                finally:
+                    shared_inputs = None
                 seed_metrics[str(seed)]["full_history"] = history
                 append_event(run_dir, {"event": "full_history_report", "seed": seed, **history})
                 if history["status"] == "completed":
-                    score = history["beat_bh_percent"]
-                    print(
-                        f"full-history exploratory: seed={seed} "
-                        f"epoch={best_record['epoch']} "
-                        f"traded={history['traded']['final_value']:,.2f} "
-                        f"sharpe={_format_optional_float(history['traded']['sharpe'])} "
-                        f"BH={history['bh']['final_value']:,.2f} "
-                        f"sharpe={_format_optional_float(history['bh']['sharpe'])} "
-                        f"beat_BH={f'{score:.1f}%' if score is not None else 'unavailable'}",
-                        flush=True,
-                    )
+                    assert development_history is not None
+                    assert best_development_record is not None
+                    for label, record, report in (
+                        ("best devel score", best_development_record, development_history),
+                        ("best cali score", best_record, history),
+                    ):
+                        score = report["beat_bh_percent"]
+                        print(
+                            f"full-history exploratory: {label}: seed={seed} "
+                            f"epoch={record['epoch']} "
+                            f"traded={_format_account_value(report['traded']['final_value'])} "
+                            f"sharpe={_format_optional_float(report['traded']['sharpe'])} "
+                            f"BH={_format_account_value(report['bh']['final_value'])} "
+                            f"sharpe={_format_optional_float(report['bh']['sharpe'])} "
+                            f"beat_BH={f'{score:.1f}%' if score is not None else 'unavailable'}",
+                            flush=True,
+                        )
                 else:
                     print(
                         f"full-history report unavailable for seed={seed}: {history['reason']}",
