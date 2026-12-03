@@ -13,5 +13,9 @@ logs/*
 plans/*
 purgatory/
 
+rl-experiment-2.toml
+rl-experiment-rs.toml
+rl-experiment-rsp7.toml
+
 studies/*
 !studies/.gitkeep
