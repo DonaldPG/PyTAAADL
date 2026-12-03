@@ -140,12 +140,17 @@ pytaaadl_rl/
 tests/           focused synthetic and regression tests
 docs/plans/      design, review, and session documentation
 logs/            local ignored logs; only .gitkeep is tracked
+purgatory/       archived pre-RL deep-learning pipeline and related inputs
 rl-experiment.toml
 pyproject.toml
 uv.lock
 ```
 
-The original `PyTAAADL__*.py`, `functions/`, and `PyTAAADL.params` files remain available for the legacy workflow.
+The pre-RL deep-learning pipeline, helper package, legacy dependencies, sample
+inputs, and generated plots are archived under `purgatory/`. They are retained
+for historical reference but are not part of the active reinforcement-learning
+runtime or test suite. See `purgatory/README.md` for the prior paths and archive
+criteria.
 
 ## Requirements
 
@@ -291,6 +296,11 @@ if they are the same, their curves overlap. The companion JSON includes the
 development model's daily values and metrics. Every epoch also has its own
 JSON report, but no separate PNG. Other epoch histories appear as thin,
 unlabeled gray lines behind the two best histories.
+Yellow and blue bars show the resolved training and validation session masks,
+including the training horizon purge. Darker bars mark up to one configured
+lookback of permitted history preceding each interval; validation history may
+overlap training when the overlap policy is enabled. Bars are clipped to the
+displayed dates. Existing PNGs are not updated automatically.
 Below the table, the plot repeats the full-history summary printed for each
 checkpoint, using actual account values. For display
 only, the plot scales all three histories to start at $10,000; the simulation, JSON,

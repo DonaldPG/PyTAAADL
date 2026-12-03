@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date
 from hashlib import sha256
 import json
@@ -32,6 +32,7 @@ from .features import (
     FeatureNormalizer,
     MonthlyDecision,
     build_monthly_decision,
+    contiguous_history_eligible,
     monthly_decision_indexes,
 )
 from .policy import StockSelectionPolicy
@@ -65,32 +66,374 @@ def complete_years(panel: MarketPanel) -> tuple[int, ...]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SplitWindow:
+    split_mode: str
+    split_kind: str
+    data_start_year: int
+    train_start_year: int
+    train_end_year: int
+    val_start_year: int
+    val_end_year: int
+    locked_start_year: int
+    locked_end_year: int
+    locked_holdout_years: tuple[int, int]
+    chronologically_unbiased: bool
+    validation_year: int
+    validation_lookback_policy: str
+    development_years: tuple[int, ...]
+
+    @property
+    def locked_years(self) -> tuple[int, int]:
+        return self.locked_holdout_years
+
+    @property
+    def validation_label(self) -> str:
+        if self.val_start_year == self.val_end_year:
+            return str(self.val_start_year)
+        return f"{self.val_start_year}-{self.val_end_year}"
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "mode": self.split_mode,
+            "split_mode": self.split_mode,
+            "split_kind": self.split_kind,
+            "data_start_year": self.data_start_year,
+            "train_start_year": self.train_start_year,
+            "train_end_year": self.train_end_year,
+            "val_start_year": self.val_start_year,
+            "val_end_year": self.val_end_year,
+            "locked_start_year": self.locked_start_year,
+            "locked_end_year": self.locked_end_year,
+            "locked_holdout": list(self.locked_years),
+            "chronologically_unbiased": self.chronologically_unbiased,
+            "validation_year": self.validation_year,
+            "validation_lookback_policy": self.validation_lookback_policy,
+            "development_years": list(self.development_years),
+        }
+
+    def compatibility_metadata(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in self.metadata().items()
+            if key not in {"mode", "development_years"}
+        }
+
+
 def resolve_year_split(
-    panel: MarketPanel, config: ExperimentConfig
-) -> tuple[int, tuple[int, int], tuple[int, ...]]:
-    years = complete_years(panel)
-    if len(years) < 3:
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    *,
+    legacy_validation_year: int | None = None,
+    legacy_locked_years: tuple[int, int] | None = None,
+) -> SplitWindow:
+    if not panel.dates:
+        raise MarketDataError("market panel has no observed dates")
+    data_start_year = min(value.year for value in panel.dates)
+    observed_years = {value.year for value in panel.dates}
+    years = list(complete_years(panel))
+    if len(years) < 2 and legacy_locked_years is None:
         raise MarketDataError(
-            "at least three complete years are required for development and holdout"
+            "at least two complete years are required for the locked holdout"
         )
-    y2 = years[-1]
-    locked = (y2 - 1, y2)
-    if locked[0] not in years:
-        raise MarketDataError("the two locked holdout years must both be complete")
-    development = tuple(year for year in years[:-2] if year < locked[0])
-    if not development:
-        raise MarketDataError("no complete development validation year")
-    requested = config.training.validation_year
-    if requested == 0:
-        rng = random.Random(config.training.seed)
-        validation_year = rng.choice(development)
-    elif requested not in development:
-        raise MarketDataError(
-            f"validation_year {requested} is not an eligible development year"
+    locked = (
+        legacy_locked_years
+        if legacy_locked_years is not None
+        else (years[len(years) - 2], years[len(years) - 1])
+    )
+    if locked[0] == locked[1]:
+        raise MarketDataError("locked holdout must contain two distinct years")
+    locked_values = sorted(locked)
+    if any(year not in observed_years for year in locked):
+        raise MarketDataError("both locked holdout years must exist in the panel")
+    locked_start, locked_end = min(locked), max(locked)
+    development = tuple(year for year in years if year < locked_start)
+    training = config.training
+    explicit = (
+        training.train_start_year,
+        training.train_end_year,
+        training.val_start_year,
+        training.val_end_year,
+    )
+    if any(explicit):
+        train_start, train_end, val_start, val_end = explicit
+        for field_name, year in (
+            ("train_start_year", train_start),
+            ("train_end_year", train_end),
+            ("val_start_year", val_start),
+            ("val_end_year", val_end),
+        ):
+            if year not in observed_years:
+                raise MarketDataError(
+                    f"{field_name}={year} does not exist in the loaded panel"
+                )
+        if train_start < data_start_year + 3:
+            raise MarketDataError(
+                f"train_start_year must be at least data_start_year + 3 "
+                f"({data_start_year + 3})"
+            )
+        if train_start > train_end:
+            raise MarketDataError(
+                "train_start_year must not exceed train_end_year"
+            )
+        if val_start <= train_end:
+            raise MarketDataError(
+                "val_start_year must be after train_end_year"
+            )
+        if val_end < val_start:
+            raise MarketDataError("val_end_year must not precede val_start_year")
+        if val_end >= locked_start:
+            raise MarketDataError(
+                f"val_end_year={val_end} must be before locked_start_year="
+                f"{locked_start}"
+            )
+        selected_validation_year = (
+            val_start if val_start == val_end else 0
+        )
+        split_kind = (
+            "non_temporal_diagnostic"
+            if training.split_mode == "leave-year-out"
+            else "walk_forward"
         )
     else:
-        validation_year = requested
-    return validation_year, locked, development
+        if len(development) == 0:
+            raise MarketDataError("no complete development validation year")
+        requested = (
+            training.validation_year
+            if legacy_validation_year is None
+            else legacy_validation_year
+        )
+        if requested == 0:
+            rng = random.Random(training.seed)
+            selected_validation_year = rng.choice(development)
+        elif requested not in development:
+            raise MarketDataError(
+                f"validation_year {requested} is not an eligible development year"
+            )
+        else:
+            selected_validation_year = requested
+        val_start = val_end = selected_validation_year
+        train_start = data_start_year
+        train_end = (
+            locked_start - 1
+            if training.split_mode == "leave-year-out"
+            else selected_validation_year - 1
+        )
+        split_kind = (
+            "non_temporal_diagnostic"
+            if training.split_mode == "leave-year-out"
+            else "legacy_single_year_walk_forward"
+        )
+
+    if val_start not in observed_years or val_end not in observed_years:
+        raise MarketDataError("validation boundary years must exist in the panel")
+    split = SplitWindow(
+        split_mode=training.split_mode,
+        split_kind=split_kind,
+        data_start_year=data_start_year,
+        train_start_year=train_start,
+        train_end_year=train_end,
+        val_start_year=val_start,
+        val_end_year=val_end,
+        locked_start_year=locked_start,
+        locked_end_year=locked_end,
+        locked_holdout_years=(locked_values[0], locked_values[1]),
+        chronologically_unbiased=training.split_mode == "walk-forward",
+        validation_year=selected_validation_year,
+        validation_lookback_policy=training.validation_lookback_policy,
+        development_years=development,
+    )
+    return split
+
+
+def split_feature_masks(
+    panel: MarketPanel, split: SplitWindow
+) -> tuple[np.ndarray, np.ndarray]:
+    years = np.asarray([value.year for value in panel.dates])
+    holdout = np.isin(years, split.locked_years)
+    training_context_end = (
+        split.val_start_year
+        if split.split_mode == "walk-forward"
+        else split.locked_start_year
+    )
+    training_features = (years < training_context_end) & ~holdout
+    if split.validation_lookback_policy == "disjoint":
+        validation_features = (
+            (years >= split.val_start_year) & (years <= split.val_end_year)
+        )
+    else:
+        validation_features = (years <= split.val_end_year) & ~holdout
+    return training_features, validation_features
+
+
+def validation_history_skips(
+    panel: MarketPanel,
+    validation_mask: np.ndarray,
+    feature_permitted: np.ndarray,
+    lookback_sessions: int,
+) -> dict[str, Any]:
+    skipped = sum(
+        not contiguous_history_eligible(
+            panel,
+            decision_index,
+            lookback_sessions,
+            permitted_sessions=feature_permitted,
+        )
+        for decision_index, _ in monthly_decision_indexes(panel, validation_mask)
+    )
+    reasons = (
+        {"insufficient_in_window_feature_history": skipped} if skipped else {}
+    )
+    return {"count": skipped, "reasons": reasons}
+
+
+def validation_decision_mask(
+    panel: MarketPanel,
+    validation_mask: np.ndarray,
+    feature_permitted: np.ndarray,
+    lookback_sessions: int,
+) -> np.ndarray:
+    """Exclude validation decisions that cannot form their full feature history."""
+    effective = np.asarray(validation_mask, dtype=bool).copy()
+    for decision_index, fill_index in monthly_decision_indexes(
+        panel, validation_mask
+    ):
+        if not contiguous_history_eligible(
+            panel,
+            decision_index,
+            lookback_sessions,
+            permitted_sessions=feature_permitted,
+        ):
+            effective[decision_index : fill_index + 1] = False
+    return effective
+
+
+def _training_config_hash(
+    config: ExperimentConfig, split: SplitWindow
+) -> str:
+    value = {
+        "config": config_dict(config),
+        "split": split.compatibility_metadata(),
+    }
+    return sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _legacy_manifest_split(
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    *,
+    validation_year: int,
+    locked_years: tuple[int, int],
+) -> SplitWindow:
+    """Reconstruct resolved metadata for manifests written before split windows."""
+    if not panel.dates:
+        raise MarketDataError("market panel has no observed dates")
+    data_start_year = min(value.year for value in panel.dates)
+    locked_start, locked_end = min(locked_years), max(locked_years)
+    locked_values = sorted(locked_years)
+    if config.training.split_mode == "walk-forward":
+        train_end = validation_year - 1
+        split_kind = "legacy_single_year_walk_forward"
+    else:
+        train_end = locked_start - 1
+        split_kind = "non_temporal_diagnostic"
+    return SplitWindow(
+        split_mode=config.training.split_mode,
+        split_kind=split_kind,
+        data_start_year=data_start_year,
+        train_start_year=data_start_year,
+        train_end_year=train_end,
+        val_start_year=validation_year,
+        val_end_year=validation_year,
+        locked_start_year=locked_start,
+        locked_end_year=locked_end,
+        locked_holdout_years=(locked_values[0], locked_values[1]),
+        chronologically_unbiased=config.training.split_mode == "walk-forward",
+        validation_year=validation_year,
+        validation_lookback_policy=config.training.validation_lookback_policy,
+        development_years=tuple(
+            year for year in complete_years(panel) if year < locked_start
+        ),
+    )
+
+
+def _split_masks(
+    panel: MarketPanel,
+    *,
+    horizon: int,
+    split: SplitWindow | None = None,
+    validation_year: int | None = None,
+    locked_years: tuple[int, int] | None = None,
+    split_mode: str = "walk-forward",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if horizon < 0:
+        raise ValueError("horizon cannot be negative")
+    if split is None:
+        if validation_year is None or locked_years is None:
+            raise ValueError("split or legacy validation_year and locked_years are required")
+        if not panel.dates:
+            raise MarketDataError("market panel has no observed dates")
+        data_start_year = min(value.year for value in panel.dates)
+        locked_start, locked_end = min(locked_years), max(locked_years)
+        locked_values = sorted(locked_years)
+        split = SplitWindow(
+            split_mode=split_mode,
+            split_kind=(
+                "non_temporal_diagnostic"
+                if split_mode == "leave-year-out"
+                else "legacy_single_year_walk_forward"
+            ),
+            data_start_year=data_start_year,
+            train_start_year=data_start_year,
+            train_end_year=(
+                locked_start - 1
+                if split_mode == "leave-year-out"
+                else validation_year - 1
+            ),
+            val_start_year=validation_year,
+            val_end_year=validation_year,
+            locked_start_year=locked_start,
+            locked_end_year=locked_end,
+            locked_holdout_years=(locked_values[0], locked_values[1]),
+            chronologically_unbiased=split_mode == "walk-forward",
+            validation_year=validation_year,
+            validation_lookback_policy="overlap",
+            development_years=tuple(
+                year for year in complete_years(panel) if year < locked_start
+            ),
+        )
+    years = np.asarray([value.year for value in panel.dates])
+    validation = (years >= split.val_start_year) & (years <= split.val_end_year)
+    holdout = np.isin(years, split.locked_years)
+    train = (
+        (years >= split.train_start_year)
+        & (years <= split.train_end_year)
+        & ~validation
+        & ~holdout
+    )
+    for role in (validation, holdout):
+        indexes = np.flatnonzero(role)
+        if indexes.size:
+            train[
+                max(0, int(indexes[0]) - horizon) : min(
+                    len(train), int(indexes[-1]) + horizon + 1
+                )
+            ] = False
+    if split.split_mode == "walk-forward":
+        validation_indexes = np.flatnonzero(validation)
+        if validation_indexes.size:
+            train[int(validation_indexes[0]) :] = False
+    elif split.split_mode != "leave-year-out":
+        raise ValueError(f"unsupported split_mode={split.split_mode!r}")
+    if np.any(train & validation) or np.any(train & holdout) or np.any(validation & holdout):
+        raise MarketDataError("resolved split masks overlap")
+    if split.split_mode == "walk-forward" and validation.any():
+        first_validation = int(np.flatnonzero(validation)[0])
+        if train[first_validation:].any():
+            raise MarketDataError(
+                "walk-forward training sessions extend into validation"
+            )
+    return train, validation, holdout
 
 
 def choose_withheld_symbols(
@@ -102,47 +445,22 @@ def choose_withheld_symbols(
     return tuple(sorted(rng.sample(universe, min(count, len(universe)))))
 
 
-def _split_masks(
-    panel: MarketPanel,
-    *,
-    validation_year: int,
-    locked_years: tuple[int, int],
-    horizon: int,
-    split_mode: str = "leave-year-out",
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    train = np.zeros(len(panel.dates), dtype=bool)
-    validation = np.zeros(len(panel.dates), dtype=bool)
-    holdout = np.zeros(len(panel.dates), dtype=bool)
-    for index, value in enumerate(panel.dates):
-        validation[index] = value.year == validation_year
-        holdout[index] = value.year in locked_years
-        train[index] = not validation[index] and not holdout[index]
-    # Purge an H-session neighborhood around the excluded ranges at both ends.
-    for role in (validation, holdout):
-        indexes = np.flatnonzero(role)
-        if indexes.size:
-            train[max(0, int(indexes[0]) - horizon) : min(
-                len(train), int(indexes[-1]) + horizon + 1
-            )] = False
-    if split_mode == "walk-forward":
-        validation_indexes = np.flatnonzero(validation)
-        if validation_indexes.size:
-            train[int(validation_indexes[0]) :] = False
-    elif split_mode != "leave-year-out":
-        raise ValueError(f"unsupported split_mode={split_mode!r}")
-    return train, validation, holdout
-
-
 def build_training_decisions(
     panel: MarketPanel,
     config: ExperimentConfig,
     *,
     pseudo: PseudoPricePanel,
     permitted: np.ndarray,
+    feature_permitted: np.ndarray | None = None,
     withheld: Sequence[str],
 ) -> tuple[tuple[TrainingDecision, ...], list[dict[str, Any]]]:
     decisions: list[TrainingDecision] = []
     metadata: list[dict[str, Any]] = []
+    feature_mask = permitted if feature_permitted is None else np.asarray(
+        feature_permitted, dtype=bool
+    )
+    if feature_mask.shape != permitted.shape:
+        raise ValueError("feature_permitted must match the session mask")
     pairs = monthly_decision_indexes(panel, permitted)
     segment_lookup = {
         index: number
@@ -164,7 +482,7 @@ def build_training_decisions(
             panel,
             decision_index,
             config.strategy.lookback_sessions,
-            permitted_sessions=permitted,
+            permitted_sessions=feature_mask,
             withheld_symbols=withheld,
             maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
             repeat_return_atol=config.strategy.repeat_return_atol,
@@ -416,7 +734,7 @@ def _format_account_value(value: Any) -> str:
 def _training_table_header(*, epochs: int, risk_metric: str) -> str:
     width = max(len(str(epochs)), 5)
     return (
-        f"{'seed':>4}  {'epoch':>{width}}  {'development_year':>16}  "
+        f"{'seed':>4}  {'epoch':>{width}}  {'validation_window':>16}  "
         f"{'policy_value':>13}  {f'policy_{risk_metric}':>13}  "
         f"{'basket_value':>13}  {f'basket_{risk_metric}':>13}  "
         f"{'calibration_score':>17}  "
@@ -440,6 +758,7 @@ def _training_table_row(
     risk_metric: str,
     calibration_value: float | None = None,
     new_best_calibration: bool = False,
+    validation_window: str | None = None,
 ) -> str:
     width = max(len(str(epochs)), 5)
     unavailable = (
@@ -447,7 +766,8 @@ def _training_table_row(
         f"{benchmark_metrics['execution_data_unavailable']}"
     )
     return (
-        f"{seed:>4}  {epoch:>{width}}  {validation_year:>16}  "
+        f"{seed:>4}  {epoch:>{width}}  "
+        f"{(validation_window or str(validation_year)):>16}  "
         f"{_format_account_value(policy_metrics['terminal_account_value']):>13}  "
         f"{_format_optional_float(policy_metrics[f'{risk_metric}_ratio']):>13}  "
         f"{_format_account_value(benchmark_metrics['terminal_account_value']):>13}  "
@@ -590,16 +910,36 @@ def train_run(
                 file=sys.stderr, flush=True,
             )
             write_config_toml(config, run_dir / "config.toml")
-            validation_year, locked_years, development_years = resolve_year_split(
-                panel, config
-            )
+            split = resolve_year_split(panel, config)
+            validation_year = split.validation_year
             train_mask, validation_mask, holdout_mask = _split_masks(
                 panel,
-                validation_year=validation_year,
-                locked_years=locked_years,
+                split=split,
                 horizon=config.strategy.horizon_sessions,
-                split_mode=config.training.split_mode,
             )
+            training_feature_mask, validation_feature_mask = split_feature_masks(
+                panel, split
+            )
+            validation_skips = validation_history_skips(
+                panel,
+                validation_mask,
+                validation_feature_mask,
+                config.strategy.lookback_sessions,
+            )
+            validation_execution_mask = validation_decision_mask(
+                panel,
+                validation_mask,
+                validation_feature_mask,
+                config.strategy.lookback_sessions,
+            )
+            manifest.split = split.metadata()
+            manifest.split["validation_skipped_decisions"] = validation_skips
+            if split.split_kind == "non_temporal_diagnostic":
+                manifest.split["warning"] = (
+                    "NON-TEMPORAL DIAGNOSTIC: leave-year-out may train on dates "
+                    "after validation and is not a walk-forward or deployment-like estimate."
+                )
+            save_manifest(run_dir, manifest)
             withheld = choose_withheld_symbols(
                 panel,
                 config.training.withheld_stock_fraction,
@@ -607,7 +947,12 @@ def train_run(
             )
             pseudo = PseudoPricePanel.from_market_panel(panel, train_mask)
             training, training_meta = build_training_decisions(
-                panel, config, pseudo=pseudo, permitted=train_mask, withheld=withheld
+                panel,
+                config,
+                pseudo=pseudo,
+                permitted=train_mask,
+                feature_permitted=training_feature_mask,
+                withheld=withheld,
             )
             if not training:
                 raise MarketDataError(
@@ -630,15 +975,21 @@ def train_run(
             from .environment import AccountingError
             from .full_history import (
                 combine_full_history_reports, format_full_history_summary,
-                prepare_full_history_inputs, report_full_history, write_full_history_csv,
+                prepare_full_history_inputs, report_full_history, split_overlay_masks,
+                write_full_history_csv,
             )
 
             print(
-                f"train: preparing inference comparison for development year {validation_year}",
+                "train: preparing inference comparison for validation window "
+                f"{split.validation_label}",
                 file=sys.stderr, flush=True,
             )
             progress_decisions, benchmark_metrics = prepare_progress_backtests(
-                panel, config, validation_mask, holdout_mask
+                panel,
+                config,
+                validation_execution_mask,
+                holdout_mask,
+                feature_permitted=validation_feature_mask,
             )
             trainer_config = TrainingConfig(
                 learning_rate=config.training.learning_rate,
@@ -664,9 +1015,41 @@ def train_run(
                     config.training.risk_adjusted_objective_weight
                 ),
             )
-            config_hash = sha256(
-                json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
-            ).hexdigest()
+            train_indexes = np.flatnonzero(train_mask)
+            validation_indexes = np.flatnonzero(validation_mask)
+            if not train_indexes.size or not validation_indexes.size:
+                raise MarketDataError(
+                    "training and validation windows must both contain sessions"
+                )
+            train_start = panel.dates[int(train_indexes[0])]
+            train_stop = panel.dates[int(train_indexes[-1])]
+            validation_start = panel.dates[int(validation_indexes[0])]
+            validation_stop = panel.dates[int(validation_indexes[-1])]
+            print(
+                "split verification: "
+                f"kind={split.split_kind} "
+                f"mode={split.split_mode} "
+                f"training={train_start.isoformat()}..{train_stop.isoformat()} "
+                f"({train_start.year}-{train_stop.year}) "
+                f"validation={validation_start.isoformat()}..{validation_stop.isoformat()} "
+                f"({validation_start.year}-{validation_stop.year})",
+                flush=True,
+            )
+            if split.split_kind == "non_temporal_diagnostic":
+                print(
+                    "NON-TEMPORAL DIAGNOSTIC: leave-year-out may train on dates "
+                    "after validation; this is not walk-forward or deployment-like.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if validation_skips["count"]:
+                print(
+                    "validation history skips: "
+                    f"{validation_skips['count']} "
+                    f"({validation_skips['reasons']})",
+                    flush=True,
+                )
+            config_hash = _training_config_hash(config, split)
             seed_metrics: dict[str, dict[str, Any]] = {}
             primary_loss = None
             all_seeds = tuple(dict.fromkeys(config.training.seeds))
@@ -811,7 +1194,11 @@ def train_run(
                         calibration_metrics, config.training.risk_metric
                     )
                     policy_metrics = progress_policy_backtest(
-                        trainer, panel, config, validation_mask, progress_decisions
+                        trainer,
+                        panel,
+                        config,
+                        validation_execution_mask,
+                        progress_decisions,
                     )
                     risk_key = f"{config.training.risk_metric}_ratio"
                     policy_risk = policy_metrics[risk_key]
@@ -931,6 +1318,8 @@ def train_run(
                         "epoch": epoch,
                         "role": "development_validation",
                         "validation_year": validation_year,
+                        "split_kind": split.split_kind,
+                        "chronologically_unbiased": split.chronologically_unbiased,
                         "risk_free_rate": 0.0,
                         "policy": policy_metrics,
                         "equal_weight_benchmark": benchmark_metrics,
@@ -953,6 +1342,7 @@ def train_run(
                         epoch=epoch,
                         epochs=config.training.epochs,
                         validation_year=validation_year,
+                        validation_window=split.validation_label,
                         policy_metrics=policy_metrics,
                         benchmark_metrics=benchmark_metrics,
                         beat_basket=beat_basket,
@@ -1054,8 +1444,15 @@ def train_run(
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
                     combine_full_history_reports(
-                        run_dir, history, development_history, config, manifest.run_id,
+                        run_dir, history, reports[development_epoch], config, manifest.run_id,
                         seed, calibration_epoch, development_epoch,
+                        split_overlay=(
+                            panel.dates,
+                            split_overlay_masks(
+                                train_mask, validation_mask, training_feature_mask,
+                                validation_feature_mask, config.strategy.lookback_sessions,
+                            ),
+                        ),
                         other_reports=[
                             report for epoch, report in reports.items()
                             if epoch not in {calibration_epoch, development_epoch}
@@ -1090,12 +1487,8 @@ def train_run(
                     )
                 if seed == config.training.seed:
                     primary_loss = seed_metrics[str(seed)]
-            manifest.split = {
-                "mode": config.training.split_mode,
-                "validation_year": validation_year,
-                "locked_holdout": list(locked_years),
+            manifest.split.update({
                 "withheld_symbols": list(withheld),
-                "development_years": list(development_years),
                 "train_sessions": int(train_mask.sum()),
                 "validation_sessions": int(validation_mask.sum()),
                 "holdout_sessions": int(holdout_mask.sum()),
@@ -1111,7 +1504,7 @@ def train_run(
                     for index in range(split_at)
                 ),
                 "embargo_sessions": config.strategy.horizon_sessions,
-            }
+            })
             final_losses = [
                 item["final_loss"] for item in seed_metrics.values()
                 if "final_loss" in item
@@ -1236,11 +1629,40 @@ def load_trainer_checkpoint(
         raise ArtifactError("checkpoint hash mismatch")
     payload = _load_checkpoint(checkpoint_path)
     checkpoint_config = config_dict(config)
-    if "relative_score_weight" not in manifest.resolved_config["training"]:
-        checkpoint_config["training"].pop("relative_score_weight")
-    config_hash = sha256(
-        json.dumps(checkpoint_config, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    for section, values in checkpoint_config.items():
+        original = manifest.resolved_config.get(section, {})
+        for key in set(values) - set(original):
+            values.pop(key)
+    if manifest.split.get("split_kind") is None:
+        config_hash = sha256(
+            json.dumps(checkpoint_config, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+    else:
+        compatibility_keys = (
+            "split_mode",
+            "split_kind",
+            "data_start_year",
+            "train_start_year",
+            "train_end_year",
+            "val_start_year",
+            "val_end_year",
+            "locked_start_year",
+            "locked_end_year",
+            "locked_holdout",
+            "chronologically_unbiased",
+            "validation_year",
+            "validation_lookback_policy",
+        )
+        compatibility_split = {
+            key: manifest.split[key]
+            for key in compatibility_keys
+        }
+        config_hash = sha256(
+            json.dumps(
+                {"config": checkpoint_config, "split": compatibility_split},
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
     if payload.get("config_hash") != config_hash:
         raise ArtifactError("checkpoint config hash mismatch")
     trainer.load_checkpoint(payload, inference_only=True)

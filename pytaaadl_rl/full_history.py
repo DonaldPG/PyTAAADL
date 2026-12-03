@@ -25,6 +25,14 @@ from .features import (
 from .training import ReinforceTrainer
 
 
+SPLIT_COLORS = {
+    "training": "#FBE58B",
+    "training_context": "#E7BE35",
+    "validation": "#B9E2F5",
+    "validation_context": "#63B3D7",
+}
+
+
 def _repair_price_history(prices: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
     values = np.array(prices, dtype=np.float64, copy=True)
     if values.ndim != 1:
@@ -395,11 +403,90 @@ def format_full_history_summary(label: str, seed: int, epoch: int, report: Mappi
     )
 
 
+def split_overlay_masks(
+    training: np.ndarray, validation: np.ndarray,
+    training_features: np.ndarray, validation_features: np.ndarray,
+    lookback_sessions: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def context(mask: np.ndarray, features: np.ndarray) -> np.ndarray:
+        result = np.zeros(len(mask), dtype=bool)
+        starts = np.flatnonzero(mask & ~np.r_[False, mask[:-1]])
+        for start in starts:
+            first = max(0, int(start) - lookback_sessions)
+            result[first:start] |= features[first:start]
+        return result
+
+    training_context = context(training, training_features)
+    validation_context = context(validation, validation_features)
+    return training, training_context, validation, validation_context
+
+
+def _add_split_overlay(
+    axes: Any, dates: Sequence[date],
+    overlay: tuple[Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+) -> None:
+    import matplotlib.dates as mdates
+    import matplotlib.patches as mpatches
+
+    source_dates, source_masks = overlay
+    date_indexes = {value: index for index, value in enumerate(source_dates)}
+    try:
+        indexes = [date_indexes[value] for value in dates]
+    except KeyError as exc:
+        raise MarketDataError(f"plot date missing from split panel: {exc.args[0]}") from exc
+    masks = tuple(mask[indexes] for mask in source_masks)
+    labels = {
+        "training": "Training dates",
+        "training_context": "Training context",
+        "validation": "Validation dates",
+        "validation_context": "Validation context",
+    }
+    for mask, name in zip(
+        masks,
+        ("training", "training_context", "validation", "validation_context"),
+        strict=True,
+    ):
+        indexes = np.flatnonzero(mask)
+        if not indexes.size:
+            continue
+        segments: list[tuple[int, int]] = []
+        start = previous = int(indexes[0])
+        for raw_index in indexes[1:]:
+            index = int(raw_index)
+            if index != previous + 1:
+                segments.append((start, previous + 1))
+                start = index
+            previous = index
+        segments.append((start, previous + 1))
+        for segment_number, (first, stop) in enumerate(segments):
+            end = min(stop, len(dates) - 1)
+            axes.add_patch(
+                mpatches.Rectangle(
+                    (float(mdates.date2num(dates[first])), 0.0),
+                    max(
+                        1.0,
+                        float(mdates.date2num(dates[end]))
+                        - float(mdates.date2num(dates[first])),
+                    ),
+                    0.065,
+                    transform=axes.get_xaxis_transform(),
+                    facecolor=SPLIT_COLORS[name],
+                    edgecolor="none",
+                    alpha=0.6 if name in ("training", "training_context") else 0.7,
+                    label=labels[name] if segment_number == 0 else "_nolegend_",
+                    zorder=1,
+                )
+            )
+
+
 def _plot(
     path: Path, dates: list[date], traded: np.ndarray, bh: np.ndarray,
     config: ExperimentConfig, run_id: str, seed: int, epoch: int, score: float | None,
     *, development: np.ndarray | None = None, development_epoch: int | None = None,
     summary: tuple[str, str] | None = None, other_histories: Sequence[np.ndarray] = (),
+    split_overlay: tuple[
+        Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] | None = None,
 ) -> None:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -427,6 +514,11 @@ def _plot(
     ax.set_yscale("log")
     ax.set_ylim(7000, 1e10)
     ax.set_ylabel("Account value (normalized to $10,000)")
+    if split_overlay is not None:
+        _add_split_overlay(ax, dates, split_overlay)
+    else:
+        ax.text(0.01, 0.02, "Split overlay unavailable",
+                transform=ax.transAxes, fontsize=8)
     ax.grid(True, which="both", alpha=0.3)
     ax.legend()
     score_label = f"{score:.1f}%" if score is not None else "unavailable"
@@ -494,6 +586,9 @@ def combine_full_history_reports(
     config: ExperimentConfig, run_id: str, seed: int,
     calibration_epoch: int, development_epoch: int,
     *, other_reports: Sequence[dict[str, Any]] = (),
+    split_overlay: tuple[
+        Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] | None = None,
 ) -> None:
     calibration_path = run_dir / calibration["data"]
     calibration_data = json.loads(calibration_path.read_text(encoding="utf-8"))
@@ -531,6 +626,7 @@ def combine_full_history_reports(
             format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
         ),
         other_histories=other_histories,
+        split_overlay=split_overlay,
     )
     calibration_data["development_comparison"] = {
         "epoch": development_epoch,
@@ -594,6 +690,9 @@ def report_full_history(
     panel: MarketPanel, config: ExperimentConfig, trainer: ReinforceTrainer,
     run_dir: Path, run_id: str, seed: int, epoch: int,
     *, prepared_inputs: _FullHistoryInputs | None = None, render_plot: bool = True,
+    split_overlay: tuple[
+        Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ] | None = None,
 ) -> dict[str, Any]:
     inputs = prepared_inputs or prepare_full_history_inputs(panel, config)
     if (
@@ -742,7 +841,7 @@ def report_full_history(
     if render_plot:
         _plot(
             run_dir / f"{stem}.png", dates, traded_array, bh_array,
-            config, run_id, seed, epoch, score,
+            config, run_id, seed, epoch, score, split_overlay=split_overlay,
         )
     atomic_write_json(run_dir / f"{stem}.json", result)
     return {

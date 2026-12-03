@@ -9,3 +9,9 @@ __pycache__/
 
 logs/*
 !logs/.gitkeep
+
+plans/*
+purgatory/
+
+studies/*
+!studies/.gitkeep

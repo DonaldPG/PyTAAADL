@@ -588,7 +588,16 @@ def test_training_emits_epoch_inference_comparison(
     mask = np.ones(len(synthetic_panel.dates), dtype=bool)
     monkeypatch.setattr(experiments, "load_market_panel", lambda *args, **kwargs: synthetic_panel)
     monkeypatch.setattr(experiments, "_input_hashes", lambda config: {})
-    monkeypatch.setattr(experiments, "resolve_year_split", lambda *args: (2020, (2021, 2022), (2020,)))
+    monkeypatch.setattr(
+        experiments,
+        "resolve_year_split",
+        lambda *_args, **_kwargs: experiments._legacy_manifest_split(
+            synthetic_panel,
+            config,
+            validation_year=2020,
+            locked_years=(2021, 2022),
+        ),
+    )
     monkeypatch.setattr(experiments, "_split_masks", lambda *args, **kwargs: (mask, mask, ~mask))
     monkeypatch.setattr(
         experiments, "build_training_decisions",
@@ -598,7 +607,11 @@ def test_training_emits_epoch_inference_comparison(
     policy = {"terminal_account_value": 110.0, "sharpe_ratio": 1.0, "execution_data_unavailable": 0}
     benchmark["sortino_ratio"] = 0.6
     policy["sortino_ratio"] = 1.1
-    monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
+    monkeypatch.setattr(
+        evaluation,
+        "prepare_progress_backtests",
+        lambda *args, **kwargs: ({}, benchmark),
+    )
     monkeypatch.setattr(evaluation, "progress_policy_backtest", lambda *args: policy)
     monkeypatch.setattr(
         ReinforceTrainer, "evaluate_calibration",
@@ -709,7 +722,16 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     mask = np.ones(len(synthetic_panel.dates), dtype=bool)
     monkeypatch.setattr(experiments, "load_market_panel", lambda *args, **kwargs: synthetic_panel)
     monkeypatch.setattr(experiments, "_input_hashes", lambda config: {})
-    monkeypatch.setattr(experiments, "resolve_year_split", lambda *args: (2020, (2021, 2022), (2020,)))
+    monkeypatch.setattr(
+        experiments,
+        "resolve_year_split",
+        lambda *_args, **_kwargs: experiments._legacy_manifest_split(
+            synthetic_panel,
+            config,
+            validation_year=2020,
+            locked_years=(2021, 2022),
+        ),
+    )
     monkeypatch.setattr(experiments, "_split_masks", lambda *args, **kwargs: (mask, mask, ~mask))
     monkeypatch.setattr(
         experiments, "build_training_decisions",
@@ -749,12 +771,17 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         }
 
     monkeypatch.setattr(full_history, "report_full_history", report)
-    monkeypatch.setattr(
-        full_history, "combine_full_history_reports",
-        lambda _run_dir, calibration, development, _config, _run_id, seed, cal_epoch, dev_epoch, *, other_reports:
+
+    def combine(_run_dir, calibration, development, _config, _run_id, seed, cal_epoch,
+                dev_epoch, *, other_reports, split_overlay):
+        overlay_dates, overlay_masks = split_overlay
+        assert overlay_dates == synthetic_panel.dates
+        np.testing.assert_array_equal(overlay_masks[0], mask)
+        np.testing.assert_array_equal(overlay_masks[2], mask)
         combined.append((calibration["data"], development["data"], seed, cal_epoch, dev_epoch,
-                         [item["data"] for item in other_reports])),
-    )
+                         [item["data"] for item in other_reports]))
+
+    monkeypatch.setattr(full_history, "combine_full_history_reports", combine)
     csv_reports = []
     monkeypatch.setattr(
         full_history, "write_full_history_csv",
@@ -807,7 +834,11 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             "sortino_ratio": 2.0, f"{risk_metric}_ratio": risk,
             "execution_data_unavailable": 0,
         }
-    monkeypatch.setattr(evaluation, "prepare_progress_backtests", lambda *args: ({}, benchmark))
+    monkeypatch.setattr(
+        evaluation,
+        "prepare_progress_backtests",
+        lambda *args, **kwargs: ({}, benchmark),
+    )
     monkeypatch.setattr(evaluation, "progress_policy_backtest", backtest)
 
     if mode in {"undefined_calibration", "mixed_calibration", "mixed_resume"}:
@@ -1027,6 +1058,14 @@ def test_legacy_manifest_and_checkpoint_load_for_inference(tmp_path) -> None:
     )
     legacy_resolved = config_dict(config)
     legacy_resolved["training"].pop("relative_score_weight")
+    for key in (
+        "train_start_year",
+        "train_end_year",
+        "val_start_year",
+        "val_end_year",
+        "validation_lookback_policy",
+    ):
+        legacy_resolved["training"].pop(key)
     legacy_hash = sha256(
         json.dumps(legacy_resolved, sort_keys=True).encode("utf-8")
     ).hexdigest()

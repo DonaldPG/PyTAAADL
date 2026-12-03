@@ -49,6 +49,11 @@ class TrainingRuntimeConfig:
     device: str = "auto"
     convolution_mode: str = "causal"
     validation_year: int = 0
+    train_start_year: int = 0
+    train_end_year: int = 0
+    val_start_year: int = 0
+    val_end_year: int = 0
+    validation_lookback_policy: str = "overlap"
     withheld_stock_fraction: float = 0.20
     epochs: int = 100
     batch_size: int = 16
@@ -60,7 +65,7 @@ class TrainingRuntimeConfig:
     baseline_update_rate: float = 0.01
     gradient_clip_norm: float = 5.0
     deterministic: bool = True
-    split_mode: str = "leave-year-out"
+    split_mode: str = "walk-forward"
     risk_metric: str = "sortino"
     risk_adjusted_objective_weight: float = 1.0
     adaptive_threshold_enabled: bool = False
@@ -155,6 +160,7 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "split_mode",
         "convolution_mode",
         "risk_metric",
+        "validation_lookback_policy",
     }:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{section}.{name} must be a nonempty string")
@@ -165,6 +171,10 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "number_stocks",
         "seed",
         "validation_year",
+        "train_start_year",
+        "train_end_year",
+        "val_start_year",
+        "val_end_year",
         "epochs",
         "batch_size",
         "maximum_repeated_sessions_per_month",
@@ -305,8 +315,22 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("discount_factor must be in [0, 1]")
     if not 0.0 <= training.baseline_update_rate <= 1.0:
         raise ConfigError("baseline_update_rate must be in [0, 1]")
-    if training.validation_year < 0:
+    if training.validation_year < 0 or training.validation_year > 9999:
         raise ConfigError("validation_year must be zero or a calendar year")
+    bounds = (
+        training.train_start_year,
+        training.train_end_year,
+        training.val_start_year,
+        training.val_end_year,
+    )
+    if any(value < 0 or value > 9999 for value in bounds):
+        raise ConfigError("training year bounds must be zero or calendar years")
+    if any(bounds) and not all(bounds):
+        raise ConfigError("all four explicit training and validation year bounds are required")
+    if all(bounds) and training.validation_year:
+        raise ConfigError(
+            "validation_year cannot be combined with explicit year bounds"
+        )
     if training.adaptive_threshold_minimum > training.adaptive_threshold_maximum:
         raise ConfigError(
             "adaptive threshold minimum cannot exceed maximum"
@@ -318,6 +342,10 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("adaptive threshold adjustments cannot be negative")
     if training.split_mode not in {"leave-year-out", "walk-forward"}:
         raise ConfigError("split_mode must be leave-year-out or walk-forward")
+    if training.validation_lookback_policy not in {"overlap", "disjoint"}:
+        raise ConfigError(
+            "validation_lookback_policy must be overlap or disjoint"
+        )
     if training.risk_metric not in {"sortino", "sharpe"}:
         raise ConfigError("risk_metric must be sortino or sharpe")
     if training.risk_adjusted_objective_weight < 0:
@@ -364,6 +392,8 @@ def config_from_dict(values: Mapping[str, Any]) -> ExperimentConfig:
         if unknown:
             raise ConfigError(f"unknown resolved config key(s) in {section}")
         resolved = {**DEFAULTS[section], **raw}
+        if section == "training" and "split_mode" not in raw:
+            resolved["split_mode"] = "leave-year-out"
         kwargs = {
             name: _coerce_value(section, name, value)
             for name, value in resolved.items()

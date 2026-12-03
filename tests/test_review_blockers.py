@@ -6,7 +6,11 @@ from datetime import date
 import numpy as np
 import torch
 
-from pytaaadl_rl.experiments import _episode_groups, _split_masks
+from pytaaadl_rl.experiments import (
+    _episode_groups,
+    _legacy_manifest_split,
+    _split_masks,
+)
 from pytaaadl_rl.policy import SampledAction
 from pytaaadl_rl.training import ReinforceTrainer, TrainingConfig, TrainingDecision
 from pytaaadl_rl.policy import StockSelectionPolicy
@@ -315,7 +319,12 @@ def test_logistic_baseline_labels_are_limited_to_development_training(
     monkeypatch.setattr(
         evaluation,
         "resolve_year_split",
-        lambda panel, cfg: (2021, (2022, 2023), (2020, 2021)),
+        lambda panel, cfg: _legacy_manifest_split(
+            panel,
+            cfg,
+            validation_year=2021,
+            locked_years=(2022, 2023),
+        ),
     )
     observed: list[np.ndarray] = []
     original_labels = feature_module.threshold_labels

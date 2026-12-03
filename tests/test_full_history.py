@@ -92,6 +92,82 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
     assert bh == pytest.approx([250_000, 125_000])
 
 
+def test_plot_adds_translucent_split_overlay_at_bottom(tmp_path, monkeypatch):
+    from matplotlib.axes import Axes
+    import matplotlib.dates as mdates
+    from pytaaadl_rl.experiments import _split_masks, resolve_year_split, split_feature_masks
+
+    original_add_patch = Axes.add_patch
+    patches = []
+
+    def capture_patch(ax, patch):
+        patches.append(patch)
+        return original_add_patch(ax, patch)
+
+    monkeypatch.setattr(Axes, "add_patch", capture_patch)
+    source_dates = tuple(
+        value.date() for value in pd.bdate_range("2000-01-03", "2026-11-25")
+    )
+    panel = MarketPanel(
+        dates=source_dates, symbols=("A",),
+        adjusted_close=np.ones((len(source_dates), 1)),
+        source_path=tmp_path / "synthetic", data_hash="synthetic",
+    )
+    config = load_config(overrides=[
+        "training.train_start_year=2004", "training.train_end_year=2020",
+        "training.val_start_year=2021", "training.val_end_year=2023",
+    ])
+    split = resolve_year_split(panel, config)
+    train, validation, _ = _split_masks(panel, split=split, horizon=21)
+    train_features, val_features = split_feature_masks(panel, split)
+    overlay = (
+        source_dates,
+        full_history.split_overlay_masks(train, validation, train_features, val_features, 252),
+    )
+    dates = [value for value in source_dates if value.year >= 2002]
+    values = np.linspace(100_000.0, 120_000.0, len(dates))
+    full_history._plot(
+        tmp_path / "split-overlay.png",
+        dates,
+        values,
+        values * 0.95,
+        config,
+        "fixture",
+        0,
+        100,
+        None,
+        split_overlay=overlay,
+    )
+
+    split_patches = [
+        patch for patch in patches
+        if patch.get_label() != "_nolegend_"
+        and patch.get_facecolor()[:3] != (0.0, 0.0, 0.0)
+    ]
+    assert split_patches
+    alphas = {patch.get_label(): patch.get_alpha() for patch in split_patches}
+    assert alphas["Training dates"] == 0.6
+    assert alphas["Training context"] == 0.6
+    assert alphas["Validation dates"] == 0.7
+    assert alphas["Validation context"] == 0.7
+    by_label = {patch.get_label(): patch for patch in split_patches}
+    for label, start, end in (
+        ("Training dates", date(2004, 1, 1), date(2020, 12, 3)),
+        ("Training context", date(2003, 1, 14), date(2004, 1, 1)),
+        ("Validation dates", date(2021, 1, 1), date(2024, 1, 1)),
+        ("Validation context", date(2020, 1, 15), date(2021, 1, 1)),
+    ):
+        patch = by_label[label]
+        assert patch.get_x() == mdates.date2num(start)
+        assert patch.get_x() + patch.get_width() == mdates.date2num(end)
+    assert all(patch.get_y() == 0.0 for patch in split_patches)
+    assert all(patch.get_height() == 0.065 for patch in split_patches)
+    assert {"Training dates", "Training context",
+            "Validation dates", "Validation context"} <= {
+        patch.get_label() for patch in split_patches
+    }
+
+
 def test_comparison_plot_displays_annualized_model_returns_and_20_year_metrics(
     tmp_path, monkeypatch,
 ):
@@ -657,9 +733,9 @@ def test_both_portfolios_use_month_end_quote_then_liquidate_without_hdf_writes(
         fills.append(result)
         return result
 
-    def capture_plot(path, dates, traded, bh, *args):
+    def capture_plot(path, dates, traded, bh, *args, **kwargs):
         plotted.append((traded.copy(), bh.copy()))
-        original_plot(path, dates, traded, bh, *args)
+        original_plot(path, dates, traded, bh, *args, **kwargs)
 
     monkeypatch.setattr(full_history, "_predict_selection", select)
     monkeypatch.setattr(full_history, "rebalance", capture_fill)

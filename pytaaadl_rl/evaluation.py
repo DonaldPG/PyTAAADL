@@ -29,12 +29,21 @@ from .environment import (
 )
 from .experiments import (
     _split_masks,
+    _legacy_manifest_split,
     build_training_decisions,
     choose_withheld_symbols,
     load_trainer_checkpoint,
     resolve_year_split,
+    split_feature_masks,
+    validation_decision_mask,
+    validation_history_skips,
 )
-from .features import MonthlyDecision, build_monthly_decision, monthly_decision_indexes
+from .features import (
+    MonthlyDecision,
+    build_monthly_decision,
+    eligibility_at_decision,
+    monthly_decision_indexes,
+)
 from .selection import (
     ProbabilityPrediction,
     Selection,
@@ -210,9 +219,18 @@ def prepare_progress_backtests(
     config: ExperimentConfig,
     validation_mask: np.ndarray,
     holdout_mask: np.ndarray,
+    *,
+    feature_permitted: np.ndarray | None = None,
 ) -> tuple[dict[date, MonthlyDecision], dict[str, Any]]:
-    """Prepare a fixed, inference-only comparison for the development year."""
-    feature_permitted = np.logical_not(holdout_mask)
+    """Prepare a fixed, inference-only comparison for the validation window."""
+    if feature_permitted is None:
+        feature_permitted = np.logical_not(holdout_mask)
+    validation_mask = validation_decision_mask(
+        panel,
+        validation_mask,
+        feature_permitted,
+        config.strategy.lookback_sessions,
+    )
     decisions: dict[date, MonthlyDecision] = {}
     eligible_basket: dict[date, tuple[str, ...]] = {}
     universe = set(panel.universe_symbols)
@@ -359,19 +377,52 @@ def evaluate_run(
     else:
         role = "validation"
     panel = _panel_from_config(config)
+    if manifest.split.get("split_kind") is None:
+        split = _legacy_manifest_split(
+            panel,
+            config,
+            validation_year=int(manifest.split["validation_year"]),
+            locked_years=tuple(manifest.split["locked_holdout"]),
+        )
+    else:
+        split = resolve_year_split(panel, config)
+        if any(
+            manifest.split.get(key) != value
+            for key, value in split.compatibility_metadata().items()
+        ):
+            raise MarketDataError(
+                "resolved split metadata does not match the loaded panel and config"
+            )
     train_mask, validation_mask, holdout_mask = _split_masks(
         panel,
-        validation_year=int(manifest.split["validation_year"]),
-        locked_years=tuple(manifest.split["locked_holdout"]),
+        split=split,
         horizon=config.strategy.horizon_sessions,
-        split_mode=config.training.split_mode,
     )
     del train_mask
-    permitted = holdout_mask if include_holdout else validation_mask
+    _training_feature_mask, validation_feature_mask = split_feature_masks(
+        panel, split
+    )
+    validation_execution_mask = validation_decision_mask(
+        panel,
+        validation_mask,
+        validation_feature_mask,
+        config.strategy.lookback_sessions,
+    )
+    permitted = holdout_mask if include_holdout else validation_execution_mask
     feature_permitted = (
         np.ones(len(panel.dates), dtype=bool)
         if include_holdout
-        else np.logical_not(holdout_mask)
+        else validation_feature_mask
+    )
+    validation_skips = (
+        validation_history_skips(
+            panel,
+            validation_mask,
+            validation_feature_mask,
+            config.strategy.lookback_sessions,
+        )
+        if not include_holdout
+        else {"count": 0, "reasons": {}}
     )
     pseudo = panel.adjusted_close if include_holdout else PseudoPricePanel.from_market_panel(
         panel, feature_permitted
@@ -419,6 +470,16 @@ def evaluate_run(
             repeat_return_atol=config.strategy.repeat_return_atol,
             stateful_selection_function=choose_state,
             lookback_sessions=config.strategy.lookback_sessions,
+            eligibility_function=lambda index: eligibility_at_decision(
+                panel,
+                index,
+                config.strategy.lookback_sessions,
+                permitted_sessions=feature_permitted,
+                maximum_repeated_sessions_per_month=(
+                    config.strategy.maximum_repeated_sessions_per_month
+                ),
+                repeat_return_atol=config.strategy.repeat_return_atol,
+            ),
         )
         metrics = account_metrics(results, config.costs.initial_account_value)
         per_seed[str(seed)] = {
@@ -436,6 +497,18 @@ def evaluate_run(
     output = {
         "role": role,
         "run_id": run_id,
+        "split": {
+            **split.metadata(),
+            "validation_skipped_decisions": validation_skips,
+        },
+        "split_kind": split.split_kind,
+        "chronologically_unbiased": split.chronologically_unbiased,
+        "warning": (
+            "NON-TEMPORAL DIAGNOSTIC: leave-year-out may train on dates after "
+            "validation and is not a walk-forward or deployment-like estimate."
+            if split.split_kind == "non_temporal_diagnostic"
+            else None
+        ),
         "epoch": int(primary_payload.get("epoch", 0)),
         "metrics": primary_metrics,
         "statuses": per_seed[str(config.training.seed)]["statuses"],
@@ -542,6 +615,22 @@ def report_run(
 ) -> dict[str, Any]:
     run_dir = Path(artifact_root).resolve() / run_id
     manifest = load_manifest(run_dir)
+    split = dict(manifest.split)
+    if split.get("split_kind") is None:
+        config = config_from_dict(manifest.resolved_config)
+        diagnostic = config.training.split_mode == "leave-year-out"
+        split["split_kind"] = (
+            "non_temporal_diagnostic"
+            if diagnostic
+            else "legacy_single_year_walk_forward"
+        )
+        split["chronologically_unbiased"] = not diagnostic
+        split["validation_lookback_policy"] = "overlap"
+        if diagnostic:
+            split["warning"] = (
+                "NON-TEMPORAL DIAGNOSTIC: leave-year-out may train on dates "
+                "after validation and is not a walk-forward or deployment-like estimate."
+            )
     report = {
         "schema_version": 1,
         "run_id": run_id,
@@ -549,7 +638,8 @@ def report_run(
         "economic_assessment": manifest.economic_assessment,
         "limitation": manifest.limitation,
         "universe_label": manifest.universe_label,
-        "split": manifest.split,
+        "split": split,
+        "warning": split.get("warning"),
         "metrics": manifest.metrics,
         "checkpoints": manifest.checkpoints,
     }
@@ -573,13 +663,20 @@ def run_baseline(
     if baseline not in BASELINES:
         raise ValueError(f"unknown baseline {baseline!r}; choose from {', '.join(BASELINES)}")
     panel = _panel_from_config(config)
-    validation_year, locked_years, _ = resolve_year_split(panel, config)
+    split = resolve_year_split(panel, config)
     train_mask, validation_mask, _holdout_mask = _split_masks(
         panel,
-        validation_year=validation_year,
-        locked_years=locked_years,
+        split=split,
         horizon=config.strategy.horizon_sessions,
-        split_mode=config.training.split_mode,
+    )
+    training_feature_mask, validation_feature_mask = split_feature_masks(
+        panel, split
+    )
+    validation_execution_mask = validation_decision_mask(
+        panel,
+        validation_mask,
+        validation_feature_mask,
+        config.strategy.lookback_sessions,
     )
     withheld = choose_withheld_symbols(
         panel,
@@ -615,7 +712,7 @@ def run_baseline(
                 panel,
                 decision_index,
                 config.strategy.lookback_sessions,
-                permitted_sessions=train_mask,
+                permitted_sessions=training_feature_mask,
                 withheld_symbols=withheld,
                 maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
                 repeat_return_atol=config.strategy.repeat_return_atol,
@@ -681,7 +778,7 @@ def run_baseline(
                 panel,
                 decision_index,
                 config.strategy.lookback_sessions,
-                permitted_sessions=np.ones(len(panel.dates), dtype=bool),
+                permitted_sessions=validation_feature_mask,
                 maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
                 repeat_return_atol=config.strategy.repeat_return_atol,
             )
@@ -701,7 +798,7 @@ def run_baseline(
         )
 
     validation_pseudo = PseudoPricePanel.from_market_panel(
-        panel, validation_mask
+        panel, validation_execution_mask
     ).prices
     results = run_monthly_backtest(
         panel,
@@ -711,16 +808,42 @@ def run_baseline(
         commission_bps=config.costs.commission_bps,
         slippage_bps=config.costs.slippage_bps,
         impact_bps=config.costs.impact_bps,
-        permitted_sessions=validation_mask,
+        permitted_sessions=validation_execution_mask,
         active_prices=validation_pseudo,
         maximum_repeated_sessions_per_month=config.strategy.maximum_repeated_sessions_per_month,
         repeat_return_atol=config.strategy.repeat_return_atol,
         lookback_sessions=config.strategy.lookback_sessions,
+        eligibility_function=lambda index: eligibility_at_decision(
+            panel,
+            index,
+            config.strategy.lookback_sessions,
+            permitted_sessions=validation_feature_mask,
+            maximum_repeated_sessions_per_month=(
+                config.strategy.maximum_repeated_sessions_per_month
+            ),
+            repeat_return_atol=config.strategy.repeat_return_atol,
+        ),
+    )
+    skips = validation_history_skips(
+        panel,
+        validation_mask,
+        validation_feature_mask,
+        config.strategy.lookback_sessions,
     )
     return {
         "baseline": baseline,
         "role": "validation",
-        "validation_year": validation_year,
+        "validation_year": split.validation_year,
+        "split": {
+            **split.metadata(),
+            "validation_skipped_decisions": skips,
+        },
+        "warning": (
+            "NON-TEMPORAL DIAGNOSTIC: leave-year-out may train on dates after "
+            "validation and is not a walk-forward or deployment-like estimate."
+            if split.split_kind == "non_temporal_diagnostic"
+            else None
+        ),
         "training_decisions": int(train_mask.sum()),
         "metrics": account_metrics(results, config.costs.initial_account_value),
     }
