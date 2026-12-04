@@ -333,7 +333,7 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     row = next(item for item in rows if item["run_id"] == "run-id")
     assert row["run_id"] == "run-id" and row["json_file"] == "epoch.json"
     assert row["datetime_local"] and row["epoch"] == "1"
-    assert datetime.fromisoformat(row["datetime_local"]).utcoffset() is not None
+    assert datetime.strptime(row["datetime_local"], "%Y-%m-%d_%H-%M")
     assert row["best_calibration"] == "True" and row["best_development"] == "False"
     assert float(row["final_value"]) == model[-1]
     assert float(row["bh_final_value"]) == bh[-1]
@@ -492,6 +492,10 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
     ]
     created = next(item[2] for item in texts if item[2].startswith("Created (local):"))
     assert "(UTC)" not in created
+    assert datetime.strptime(
+        created.removeprefix("Created (local): "),
+        "%Y-%m-%d_%H-%M",
+    )
     metadata_path = next(
         item[2] for item in texts
         if str(tmp_path.resolve()) in item[2]

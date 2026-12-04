@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import torch
 
 from pytaaadl_rl.artifacts import (
     RunManifest,
+    append_event,
     file_sha256,
     load_manifest,
     new_run,
@@ -205,6 +207,18 @@ def test_artifacts_duplicate_and_stale_lock_recovery(tmp_path) -> None:
     with run_lock(run_dir, recover_stale=True):
         assert (run_dir / ".lock.json").is_file()
     assert not (run_dir / ".lock.json").exists()
+
+
+def test_manifest_and_event_timestamps_use_local_minute_format(tmp_path) -> None:
+    config = _config(tmp_path)
+    run_dir, manifest = new_run(config, {"hdf5": "a", "symbols": "b"})
+    save_manifest(run_dir, manifest)
+    append_event(run_dir, {"event": "test"})
+
+    saved = json.loads((run_dir / "manifest.json").read_text())
+    event = json.loads((run_dir / "events.jsonl").read_text().splitlines()[0])
+    for timestamp in (saved["created_at"], saved["updated_at"], event["timestamp"]):
+        assert datetime.strptime(timestamp, "%Y-%m-%d_%H-%M")
 
 
 def test_training_manifest_records_resolved_auto_device(tmp_path, monkeypatch) -> None:

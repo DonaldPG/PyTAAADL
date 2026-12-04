@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -20,10 +20,15 @@ from .config import ConfigError, ExperimentConfig, config_dict
 
 SCHEMA_VERSION = 1
 RUN_ID_LENGTH = 16
+LOCAL_TIMESTAMP_FORMAT = "%Y-%m-%d_%H-%M"
 
 
 class ArtifactError(RuntimeError):
     """A run artifact operation is unsafe or impossible."""
+
+
+def local_timestamp() -> str:
+    return datetime.now().astimezone().strftime(LOCAL_TIMESTAMP_FORMAT)
 
 
 def canonical_json(value: Any) -> bytes:
@@ -162,7 +167,7 @@ class RunManifest:
     universe_label: str = "CURRENT_SYMBOL_LIST_UNIVERSE"
     limitation: str = "Current symbol list may contain survivorship bias."
     created_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=local_timestamp
     )
     updated_at: str = ""
     error: str | None = None
@@ -207,7 +212,7 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> None:
 
 def append_event(run_dir: str | Path, event: Mapping[str, Any]) -> None:
     payload = dict(event)
-    payload.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
+    payload.setdefault("timestamp", local_timestamp())
     with (Path(run_dir) / "events.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(canonical_json(payload).decode("utf-8") + "\n")
         stream.flush()
@@ -215,7 +220,7 @@ def append_event(run_dir: str | Path, event: Mapping[str, Any]) -> None:
 
 
 def save_manifest(run_dir: str | Path, manifest: RunManifest) -> None:
-    manifest.updated_at = datetime.now(timezone.utc).isoformat()
+    manifest.updated_at = local_timestamp()
     atomic_write_json(Path(run_dir) / "manifest.json", manifest.to_dict())
 
 
@@ -331,7 +336,7 @@ def run_lock(
         json.dump(
             {
                 "pid": os.getpid(),
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": local_timestamp(),
             },
             stream,
         )

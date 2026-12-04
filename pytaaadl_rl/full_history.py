@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence, TypedDict
 
 import numpy as np
 
-from .artifacts import atomic_write_bytes, atomic_write_json
+from .artifacts import atomic_write_bytes, atomic_write_json, local_timestamp
 from .baselines import no_trade
 from .config import ExperimentConfig
 from .data import MarketDataError, MarketPanel
@@ -661,7 +661,7 @@ def _plot(
     histogram_ax.legend(loc="upper right", fontsize=5, framealpha=0.7)
     ax.tick_params(axis="x", labelbottom=False)
 
-    created = datetime.now().astimezone().isoformat(timespec="seconds")
+    created = local_timestamp()
     json_path = path.with_suffix(".json").resolve()
     if summary is not None:
         fig.text(0.08, 0.19, "full-history exploratory:\n" + "\n".join(summary),
@@ -775,7 +775,7 @@ def write_full_history_csv(
     for epoch, (report, data) in epoch_rows.items():
         beat_bh_count = 0
         row: dict[str, Any] = {
-            "datetime_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "datetime_local": local_timestamp(),
             "run_id": run_id, "json_file": report["data"],
             "seed": seed, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
             "best_development": epoch == development_epoch,
