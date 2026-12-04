@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 import csv
 import io
 import json
@@ -15,7 +15,7 @@ import numpy as np
 
 from .artifacts import atomic_write_bytes, atomic_write_json
 from .baselines import no_trade
-from .config import ExperimentConfig, config_dict
+from .config import ExperimentConfig
 from .data import MarketDataError, MarketPanel
 from .environment import AccountingError, PortfolioState, mark_to_market, rebalance
 from .evaluation import _predict_selection
@@ -317,6 +317,22 @@ class RiskMetrics(TypedDict):
 
 
 REPORT_YEARS = (20, 15, 10, 5, 3, 2, 1)
+PROBABILITY_BIN_EDGES = np.asarray((
+    0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40,
+    0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85,
+    0.90, 0.95, 1.00,
+))
+
+
+def _bin_probabilities(probabilities: Mapping[str, float] | Sequence[float]) -> np.ndarray:
+    values = (
+        probabilities.values()
+        if isinstance(probabilities, Mapping)
+        else probabilities
+    )
+    return np.histogram(
+        np.fromiter(values, dtype=float), bins=PROBABILITY_BIN_EDGES,
+    )[0]
 
 
 def _risk_metrics(values: np.ndarray) -> RiskMetrics:
@@ -484,16 +500,21 @@ def _plot(
     config: ExperimentConfig, run_id: str, seed: int, epoch: int, score: float | None,
     *, development: np.ndarray | None = None, development_epoch: int | None = None,
     summary: tuple[str, str] | None = None, other_histories: Sequence[np.ndarray] = (),
+    probability_history: Sequence[tuple[date, Mapping[str, float]]] = (),
+    target_horizon_sessions: int | None = None,
+    target_threshold_percent: float | None = None,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
 ) -> None:
+    from matplotlib import colormaps, ticker
     from matplotlib.backends.backend_agg import FigureCanvasAgg
+    import matplotlib.colors as mcolors
     from matplotlib.figure import Figure
 
-    fig = Figure(figsize=(16, 11))
+    fig = Figure(figsize=(16, 12))
     FigureCanvasAgg(fig)
-    ax = fig.add_axes((0.08, 0.44, 0.84, 0.48))
+    ax = fig.add_axes((0.08, 0.45, 0.84, 0.51))
     plot_dates = np.asarray(dates, dtype="datetime64[D]")
     scale = 10_000.0 / config.costs.initial_account_value
     plot_bh = bh * scale
@@ -555,7 +576,7 @@ def _plot(
             row.extend(display(development))
         row.extend(display(bh))
         rows.append(row)
-    table_ax = fig.add_axes((0.08, 0.24, 0.84, 0.16))
+    table_ax = fig.add_axes((0.08, 0.20, 0.84, 0.12))
     table_ax.axis("off")
     table_ax.table(
         cellText=rows,
@@ -571,13 +592,83 @@ def _plot(
         loc="center",
         cellLoc="center",
     )
-    created = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    params = json.dumps(config_dict(config), sort_keys=True, ensure_ascii=True)
+
+    histogram_ax = fig.add_axes((0.08, 0.34, 0.84, 0.11), sharex=ax)
+    histogram_dates = [value for value, _ in probability_history]
+    histogram_values = np.zeros((
+        len(PROBABILITY_BIN_EDGES) - 1, len(histogram_dates),
+    ), dtype=int)
+    for column, (_, probabilities) in enumerate(probability_history):
+        histogram_values[:, column] = _bin_probabilities(probabilities)
+    if histogram_dates:
+        x_values = np.asarray(histogram_dates, dtype="datetime64[D]")
+        gaps = np.diff(x_values).astype(float)
+        typical_gap = float(np.median(gaps)) if gaps.size else 28.0
+        x_edges = np.empty(len(x_values) + 1, dtype=float)
+        x_numeric = np.asarray(x_values, dtype=float)
+        x_edges[1:-1] = (x_numeric[:-1] + x_numeric[1:]) / 2.0
+        if len(x_values) > 1:
+            x_edges[0] = x_numeric[0] - (x_numeric[1] - x_numeric[0]) / 2
+            x_edges[-1] = x_numeric[-1] + (x_numeric[-1] - x_numeric[-2]) / 2
+        else:
+            x_edges[0] = x_numeric[0] - typical_gap / 2
+            x_edges[-1] = x_numeric[-1] + typical_gap / 2
+        maximum = 3 * config.strategy.number_stocks
+        histogram_display = np.minimum(histogram_values, maximum)
+        colors = colormaps["viridis"].resampled(maximum + 1)
+        band_colors = [(1.0, 1.0, 1.0, 1.0), *colors(np.arange(1, maximum + 1))]
+        cmap = mcolors.ListedColormap(band_colors)
+        norm = mcolors.BoundaryNorm(
+            np.arange(-0.5, maximum + 1.5, 1.0), cmap.N,
+        )
+        mesh = histogram_ax.pcolormesh(
+            x_edges, PROBABILITY_BIN_EDGES, histogram_display,
+            cmap=cmap, norm=norm, shading="flat",
+        )
+        colorbar_ax = fig.add_axes((0.93, 0.35, 0.015, 0.09))
+        colorbar = fig.colorbar(mesh, cax=colorbar_ax)
+        colorbar.set_label(
+            f"Eligible symbol count (capped at {maximum})"
+        )
+        colorbar.ax.yaxis.set_major_locator(ticker.MaxNLocator(integer=True, nbins=8))
+        histogram_ax.set_xlim(plot_dates[0], plot_dates[-1])
+    histogram_ax.set_yticks(PROBABILITY_BIN_EDGES)
+    histogram_ax.set_yticklabels([
+        f"{value:g}" for value in PROBABILITY_BIN_EDGES
+    ], fontsize=5)
+    if target_horizon_sessions is not None and target_threshold_percent is not None:
+        histogram_ax.set_ylabel(
+            "Clipped raw-logit bins\n"
+            f"Target: gain >= {target_threshold_percent:g}% over "
+            f"{target_horizon_sessions} sessions)"
+        )
+    else:
+        histogram_ax.set_ylabel("Clipped raw-logit bins")
+    histogram_ax.grid(
+        True, which="major", color="gray", linewidth=0.5, alpha=0.35,
+    )
+    histogram_ax.axhline(
+        config.strategy.minimum_selection_probability,
+        color="red",
+        linewidth=1.5,
+        linestyle="--",
+        zorder=3,
+        label=(
+            "Minimum selection probability: "
+            f"{config.strategy.minimum_selection_probability:g}"
+        ),
+    )
+    histogram_ax.legend(loc="upper right", fontsize=5, framealpha=0.7)
+    ax.tick_params(axis="x", labelbottom=False)
+
+    created = datetime.now().astimezone().isoformat(timespec="seconds")
+    json_path = path.with_suffix(".json").resolve()
     if summary is not None:
-        fig.text(0.08, 0.235, "full-history exploratory:\n" + "\n".join(summary),
+        fig.text(0.08, 0.19, "full-history exploratory:\n" + "\n".join(summary),
                  fontsize=8, va="top")
-    fig.text(0.08, 0.18, f"Created (UTC): {created} | Parameters (JSON):", fontsize=7)
-    fig.text(0.08, 0.165, textwrap.fill(params, width=170), fontsize=5, va="top")
+    fig.text(0.08, 0.12, f"Created (local): {created}", fontsize=7)
+    fig.text(0.08, 0.10, textwrap.fill(str(json_path), width=170),
+             fontsize=5, va="top")
     fig.savefig(path, dpi=150)
 
 
@@ -626,6 +717,15 @@ def combine_full_history_reports(
             format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
         ),
         other_histories=other_histories,
+        probability_history=[
+            (
+                date.fromisoformat(month["fill_date"]),
+                month.get("eligible_probabilities", {}),
+            )
+            for month in calibration_data.get("months", ())
+        ],
+        target_horizon_sessions=calibration_data.get("target_horizon_sessions"),
+        target_threshold_percent=calibration_data.get("target_threshold_percent"),
         split_overlay=split_overlay,
     )
     calibration_data["development_comparison"] = {
@@ -643,41 +743,67 @@ def write_full_history_csv(
     calibration_epoch: int, development_epoch: int,
 ) -> None:
     fields = [
-        "datetime_utc", "run_id", "json_file", "seed", "epoch", "best_calibration",
+        "datetime_local", "run_id", "json_file", "seed", "epoch", "best_calibration",
         "best_development", "final_value", "bh_final_value", "beat_bh_percent",
+        "beat_BH_pct",
     ]
     fields.extend(
         f"{portfolio}_{metric}_{years}y"
         for years in REPORT_YEARS for portfolio in ("model", "bh")
         for metric in ("sharpe", "annualized_gain", "average_drawdown")
     )
-    path = run_dir / "full-history-epochs.csv"
+    path = run_dir.parent / "full-history-epochs.csv"
+    epoch_rows = {}
+    for report in reports:
+        data = json.loads((run_dir / report["data"]).read_text(encoding="utf-8"))
+        epoch_rows[int(data["selected_epoch"])] = (report, data)
     existing: list[dict[str, Any]] = []
     if path.exists():
         with path.open(newline="", encoding="utf-8") as stream:
             reader = csv.DictReader(stream)
             if reader.fieldnames != fields:
                 raise MarketDataError("full-history CSV schema does not match")
-            existing = [row for row in reader if int(row["seed"]) != seed]
-    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            existing = [
+                row for row in reader
+                if not (
+                    row["run_id"] == run_id
+                    and int(row["seed"]) == seed
+                    and int(row["epoch"]) in epoch_rows
+                )
+            ]
     rows = []
-    for report in reports:
-        data = json.loads((run_dir / report["data"]).read_text(encoding="utf-8"))
-        epoch = int(data["selected_epoch"])
+    for epoch, (report, data) in epoch_rows.items():
+        beat_bh_count = 0
         row: dict[str, Any] = {
-            "datetime_utc": timestamp, "run_id": run_id, "json_file": report["data"],
+            "datetime_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "run_id": run_id, "json_file": report["data"],
             "seed": seed, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
             "best_development": epoch == development_epoch,
             "final_value": data["traded"]["final_value"],
             "bh_final_value": data["bh"]["final_value"], "beat_bh_percent": data["beat_bh_percent"],
         }
+        period_metrics = {}
         for years in REPORT_YEARS:
             for portfolio, key in (("model", "traded_values"), ("bh", "bh_values")):
+                period_metrics[(portfolio, years)] = _period_metrics(
+                    np.asarray(data[key], dtype=float), years,
+                )
                 for metric, value in zip(
                     ("sharpe", "annualized_gain", "average_drawdown"),
-                    _period_metrics(np.asarray(data[key], dtype=float), years), strict=True,
+                    period_metrics[(portfolio, years)], strict=True,
                 ):
                     row[f"{portfolio}_{metric}_{years}y"] = value
+            beat_bh_count += sum(
+                model_value is not None
+                and bh_value is not None
+                and model_value > bh_value
+                for model_value, bh_value in zip(
+                    period_metrics[("model", years)],
+                    period_metrics[("bh", years)],
+                    strict=True,
+                )
+            )
+        row["beat_BH_pct"] = 100.0 * beat_bh_count / (3 * len(REPORT_YEARS))
         rows.append(row)
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields)
@@ -693,6 +819,7 @@ def report_full_history(
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
+    target_threshold_percent: float | None = None,
 ) -> dict[str, Any]:
     inputs = prepared_inputs or prepare_full_history_inputs(panel, config)
     if (
@@ -790,6 +917,14 @@ def report_full_history(
                 "decision_date": decision_date.isoformat(), "fill_date": fill_date.isoformat(),
                 "bh_candidates": len(eligible), "bh_holdings": len(bh_shares),
                 "traded_symbols": list(traded.shares),
+                "eligible_probabilities": (
+                    dict(selection.eligible_probabilities)
+                    if selection.eligible_probabilities is not None else {}
+                ),
+                "eligible_logits": (
+                    dict(selection.eligible_logits)
+                    if selection.eligible_logits is not None else {}
+                ),
                 "start_index": len(dates) - 1,
             })
         t_marks = record_prices(_resolve_prices(
@@ -835,13 +970,25 @@ def report_full_history(
         "bh": {**_risk_metrics(bh_array), "final_value": float(bh_array[-1])},
         "beat_bh_points": total_points, "beat_bh_months": compared,
         "beat_bh_percent": score, "months": months,
+        "target_horizon_sessions": config.strategy.horizon_sessions,
+        "target_threshold_percent": target_threshold_percent,
         "price_preprocessing": preprocessing, "price_fallbacks": list(fallback_events.values()),
     }
     stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
     if render_plot:
         _plot(
             run_dir / f"{stem}.png", dates, traded_array, bh_array,
-            config, run_id, seed, epoch, score, split_overlay=split_overlay,
+            config, run_id, seed, epoch, score,
+            probability_history=[
+                (
+                    date.fromisoformat(month["fill_date"]),
+                    month["eligible_probabilities"],
+                )
+                for month in months
+            ],
+            target_horizon_sessions=config.strategy.horizon_sessions,
+            target_threshold_percent=target_threshold_percent,
+            split_overlay=split_overlay,
         )
     atomic_write_json(run_dir / f"{stem}.json", result)
     return {

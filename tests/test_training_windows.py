@@ -2,13 +2,21 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from pytaaadl_rl.artifacts import canonical_run_identity, new_run, save_manifest
+from pytaaadl_rl.artifacts import (
+    append_event,
+    atomic_write_json,
+    canonical_json,
+    canonical_run_identity,
+    new_run,
+    save_manifest,
+)
 from pytaaadl_rl.config import (
     ConfigError,
     config_dict,
@@ -30,6 +38,35 @@ from pytaaadl_rl.experiments import (
 from pytaaadl_rl.features import monthly_decision_indexes
 from pytaaadl_rl.full_history import split_overlay_masks
 from pytaaadl_rl.splits import PseudoPricePanel
+
+
+def test_json_artifacts_are_indented_but_canonical_and_events_stay_compact(
+    tmp_path: Path,
+) -> None:
+    value = {"z": [1, {"name": "caf\u00e9"}], "a": True}
+    path = tmp_path / "manifest.json"
+    atomic_write_json(path, value)
+    text = path.read_text(encoding="utf-8")
+    assert text == (
+        '{\n  "a": true,\n  "z": [\n    1,\n    {\n'
+        '      "name": "caf\\u00e9"\n    }\n  ]\n}\n'
+    )
+    assert json.loads(text) == value
+    assert canonical_json(value) == b'{"a":true,"z":[1,{"name":"caf\\u00e9"}]}'
+
+    event = {"event": "test", "timestamp": "fixed", "data": value}
+    append_event(tmp_path, event)
+    assert (tmp_path / "events.jsonl").read_bytes() == canonical_json(event) + b"\n"
+
+
+def test_json_artifact_rejects_nonfinite_values_without_replacing_file(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "manifest.json"
+    path.write_text('{"existing":true}\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        atomic_write_json(path, {"invalid": float("nan")})
+    assert path.read_text(encoding="utf-8") == '{"existing":true}\n'
 
 
 @pytest.fixture

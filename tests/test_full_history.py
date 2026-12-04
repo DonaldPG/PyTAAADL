@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 import csv
 import json
 
@@ -320,17 +320,20 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
         "traded": {"final_value": model[-1]}, "bh": {"final_value": bh[-1]},
         "beat_bh_percent": 42.8,
     }
-    (tmp_path / "epoch.json").write_text(json.dumps(data))
+    run_dir = tmp_path / "run-id"
+    run_dir.mkdir()
+    (run_dir / "epoch.json").write_text(json.dumps(data))
     reports = [{"data": "epoch.json"}]
-    full_history.write_full_history_csv(tmp_path, "run-id", 0, reports, 1, 1)
-    full_history.write_full_history_csv(tmp_path, "run-id", 1, reports, 1, 1)
-    full_history.write_full_history_csv(tmp_path, "run-id", 0, reports, 1, 2)
+    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 1)
+    full_history.write_full_history_csv(run_dir, "other-run", 0, reports, 1, 1)
+    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 2)
     with (tmp_path / "full-history-epochs.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 2
-    row = next(item for item in rows if item["seed"] == "0")
+    row = next(item for item in rows if item["run_id"] == "run-id")
     assert row["run_id"] == "run-id" and row["json_file"] == "epoch.json"
-    assert row["datetime_utc"] and row["epoch"] == "1"
+    assert row["datetime_local"] and row["epoch"] == "1"
+    assert datetime.fromisoformat(row["datetime_local"]).utcoffset() is not None
     assert row["best_calibration"] == "True" and row["best_development"] == "False"
     assert float(row["final_value"]) == model[-1]
     assert float(row["bh_final_value"]) == bh[-1]
@@ -339,6 +342,15 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert float(row["bh_annualized_gain_3y"]) == pytest.approx(0.02)
     assert float(row["model_average_drawdown_1y"]) == pytest.approx(0.0)
     assert row["model_sharpe_20y"] == row["bh_annualized_gain_5y"] == ""
+    beat_bh_count = sum(
+        row[f"model_{metric}_{years}y"] != ""
+        and row[f"bh_{metric}_{years}y"] != ""
+        and float(row[f"model_{metric}_{years}y"])
+        > float(row[f"bh_{metric}_{years}y"])
+        for years in full_history.REPORT_YEARS
+        for metric in ("sharpe", "annualized_gain", "average_drawdown")
+    )
+    assert float(row["beat_BH_pct"]) == pytest.approx(100.0 * beat_bh_count / 21)
 
 
 def test_full_history_report_backtests_plots_and_scores(tmp_path, history_panel, monkeypatch):
@@ -406,6 +418,20 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
         bounds.append((
             figure.axes[1].tables[0].get_window_extent(renderer),
             [text.get_window_extent(renderer) for text in figure.texts],
+            figure.axes[0].get_position(),
+            figure.axes[2].get_position(),
+            [label.get_text() for label in figure.axes[2].get_yticklabels()],
+            any(
+                line.get_visible()
+                for line in (
+                    *figure.axes[2].get_xgridlines(),
+                    *figure.axes[2].get_ygridlines(),
+                )
+            ),
+            [
+                (line.get_ydata()[0], line.get_linewidth(), line.get_label())
+                for line in figure.axes[2].lines
+            ],
         ))
         return original_savefig(figure, *args, **kwargs)
 
@@ -432,18 +458,46 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
     assert list(tmp_path.glob("*.png")) == [tmp_path / cal["plot"]]
     assert (tmp_path / cal["plot"]).read_bytes().startswith(b"\x89PNG")
     summary = next(item for item in texts if item[2].startswith("full-history exploratory:"))
-    assert summary[1] == pytest.approx(0.235)
+    assert summary[1] == pytest.approx(0.19)
     assert summary[2].splitlines() == [
         "full-history exploratory:",
         full_history.format_full_history_summary("best devel score", 0, 39 if same_epoch else 69, dev),
         full_history.format_full_history_summary("best cali score", 0, 39, cal),
     ]
-    table_bounds, (summary_bounds, metadata_bounds, params_bounds) = bounds[0]
+    (
+        table_bounds,
+        (summary_bounds, metadata_bounds, params_bounds),
+        main_position,
+        histogram_position,
+        histogram_labels,
+        histogram_grid_visible,
+        histogram_lines,
+    ) = bounds[0]
     assert table_bounds.y0 > summary_bounds.y1
     assert summary_bounds.y0 > metadata_bounds.y1
     assert metadata_bounds.y0 > params_bounds.y1
     assert params_bounds.y0 > 0
     assert all((tmp_path / report["data"]).exists() for report in (cal, dev))
+    assert main_position.height == pytest.approx(0.51)
+    assert histogram_position.height == pytest.approx(0.11)
+    assert histogram_labels == [f"{value:g}" for value in full_history.PROBABILITY_BIN_EDGES]
+    assert histogram_grid_visible
+    assert histogram_lines == [
+        (
+            config.strategy.minimum_selection_probability,
+            1.5,
+            "Minimum selection probability: "
+            f"{config.strategy.minimum_selection_probability:g}",
+        )
+    ]
+    created = next(item[2] for item in texts if item[2].startswith("Created (local):"))
+    assert "(UTC)" not in created
+    metadata_path = next(
+        item[2] for item in texts
+        if str(tmp_path.resolve()) in item[2]
+    )
+    assert str((tmp_path / cal["data"]).resolve()) in metadata_path.replace("\n", "")
+    assert not any("Parameters (JSON)" in item[2] for item in texts)
 
 
 def test_monthly_risk_comparison_uses_zero_for_no_downside():
@@ -503,13 +557,33 @@ def test_full_history_runs_actual_policy_inference(tmp_path, history_panel):
             parameter.zero_()
         trainer.model.probability_head.bias.fill_(2.0)
     before = {name: value.clone() for name, value in trainer.model.state_dict().items()}
-    result = full_history.report_full_history(panel, config, trainer, tmp_path, "fixture", 0, 3)
+    result = full_history.report_full_history(
+        panel, config, trainer, tmp_path, "fixture", 0, 3,
+        target_threshold_percent=0.25,
+    )
     report = json.loads((tmp_path / result["data"]).read_text())
     assert report["months"][0]["traded_symbols"] == ["S00", "S01"]
+    assert len(report["months"][0]["eligible_probabilities"]) == 17
+    assert len(report["months"][0]["eligible_logits"]) == 17
+    assert all(
+        probability == pytest.approx(
+            min(1.0, max(0.0, report["months"][0]["eligible_logits"][symbol]))
+        )
+        for symbol, probability in report["months"][0]["eligible_probabilities"].items()
+    )
+    assert report["target_horizon_sessions"] == config.strategy.horizon_sessions
+    assert report["target_threshold_percent"] == 0.25
     assert all(
         torch.equal(before[name], value)
         for name, value in trainer.model.state_dict().items()
     )
+
+
+def test_probability_histogram_includes_clipped_endpoints():
+    counts = full_history._bin_probabilities(
+        [0.0, 0.0009, 0.001, 0.049, 0.05, 0.999, 1.0]
+    )
+    assert counts.tolist() == [4, 1] + [0] * 17 + [2]
 
 
 def test_no_eligible_month_returns_explicit_status(tmp_path, synthetic_panel):

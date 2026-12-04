@@ -64,6 +64,8 @@ class Selection:
     fill_date: date | None
     status: str
     number_stocks: int
+    eligible_probabilities: Mapping[str, float] | None = None
+    eligible_logits: Mapping[str, float] | None = None
 
     def __post_init__(self) -> None:
         if self.number_stocks < 1:
@@ -94,6 +96,44 @@ class Selection:
             self.cash_weight - self.cash_slots / self.number_stocks
         ) > 1e-12:
             raise ValueError("cash_weight does not match cash_slots")
+        if self.eligible_probabilities is not None:
+            normalized_probabilities: dict[str, float] = {}
+            for raw_symbol, raw_probability in self.eligible_probabilities.items():
+                symbol = canonical_symbol(raw_symbol)
+                probability = float(raw_probability)
+                if symbol in normalized_probabilities:
+                    raise MarketDataError(f"duplicate eligible probability for {symbol}")
+                if not isfinite(probability) or probability < 0 or probability > 1:
+                    raise MarketDataError(
+                        f"eligible probability for {symbol} must be finite and in [0, 1]"
+                    )
+                normalized_probabilities[symbol] = probability
+            object.__setattr__(
+                self,
+                "eligible_probabilities",
+                MappingProxyType(dict(sorted(normalized_probabilities.items()))),
+            )
+        if self.eligible_logits is not None:
+            normalized_logits: dict[str, float] = {}
+            for raw_symbol, raw_logit in self.eligible_logits.items():
+                symbol = canonical_symbol(raw_symbol)
+                logit = float(raw_logit)
+                if symbol in normalized_logits:
+                    raise MarketDataError(f"duplicate eligible logit for {symbol}")
+                if not isfinite(logit):
+                    raise MarketDataError(
+                        f"eligible logit for {symbol} must be finite"
+                    )
+                normalized_logits[symbol] = logit
+            if self.eligible_probabilities is None:
+                raise ValueError("eligible logits require eligible probabilities")
+            if normalized_logits.keys() != self.eligible_probabilities.keys():
+                raise ValueError("eligible logit symbols must match probabilities")
+            object.__setattr__(
+                self,
+                "eligible_logits",
+                MappingProxyType(dict(sorted(normalized_logits.items()))),
+            )
         if self.desired_integer_shares is not None:
             desired: dict[str, int] = {}
             for symbol, quantity in self.desired_integer_shares.items():
@@ -147,11 +187,7 @@ def select_probabilities(
         for symbol in eligible
         if prediction.probabilities[symbol] > minimum_selection_probability
     ]
-    logits = prediction.logits
-    if logits is None:
-        candidates.sort(key=lambda item: (-item[1], item[0]))
-    else:
-        candidates.sort(key=lambda item: (-logits[item[0]], item[0]))
+    candidates.sort(key=lambda item: (-item[1], item[0]))
     chosen = candidates[: min(number_stocks, len(candidates))]
     symbols = tuple(symbol for symbol, _ in chosen)
     probabilities = tuple(probability for _, probability in chosen)
@@ -169,4 +205,6 @@ def select_probabilities(
         fill_date=fill_date,
         status="ALL_CASH" if selected_count == 0 else "SELECTED",
         number_stocks=number_stocks,
+        eligible_probabilities=prediction.probabilities,
+        eligible_logits=prediction.logits,
     )

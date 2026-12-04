@@ -69,6 +69,26 @@ def test_purchase_reduces_atomically_until_residual_cash_is_affordable() -> None
     assert result.account_value_after == pytest.approx(99.25)
 
 
+def test_large_rebalance_uses_scale_aware_conservation_tolerance() -> None:
+    old_value = 70_748_642.4792028
+    new_price = 57_884_677.85729599
+    state = PortfolioState(cash=0.0, shares={"OLD": 1}, account_value=old_value)
+
+    result = rebalance(
+        state,
+        selection(("NEW",), k=1),
+        {"OLD": old_value, "NEW": new_price},
+        commission_bps=10.0,
+        slippage_bps=0.0,
+        impact_bps=0.0,
+    )
+
+    assert result.account_value_after == pytest.approx(
+        result.account_value_before - result.costs
+    )
+    assert result.state.shares == {"NEW": 1}
+
+
 def test_unselected_holding_is_liquidated_and_all_cash_succeeds() -> None:
     state = PortfolioState(
         cash=5.0, shares={"OLD": 3}, account_value=35.0

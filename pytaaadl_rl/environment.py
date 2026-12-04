@@ -237,7 +237,11 @@ def rebalance(
         quantity * valid_prices[symbol] for symbol, quantity in target.items()
     )
     account_after = residual + desired_notional
-    if abs(account_after - (v_pre - costs)) > 1e-8:
+    conservation_tolerance = max(
+        1e-8,
+        1e-12 * max(abs(v_pre), abs(account_after), abs(costs), 1.0),
+    )
+    if abs(account_after - (v_pre - costs)) > conservation_tolerance:
         raise AccountingError("cash/share accounting did not conserve value")
     order_quantities = {
         symbol: target.get(symbol, 0) - state.shares.get(symbol, 0)

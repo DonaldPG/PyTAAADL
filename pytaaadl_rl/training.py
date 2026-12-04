@@ -615,7 +615,7 @@ class ReinforceTrainer:
                     else:
                         context = decision.global_context.to(self.device)
                     logits = self.model.forward_logits(features, context)
-                    probabilities = torch.sigmoid(logits)
+                    probabilities = logits.clamp(0.0, 1.0)
                     valid = decision.label_mask.to(
                         self.device, dtype=torch.bool
                     )
@@ -623,11 +623,13 @@ class ReinforceTrainer:
                         raise ValueError("label mask must match scored symbol count")
                     if torch.any(valid):
                         labels = decision.labels.to(
-                            self.device, dtype=probabilities.dtype
+                            self.device, dtype=logits.dtype
                         )
                         bce_values.append(
                             nn.functional.binary_cross_entropy(
-                                probabilities[valid], labels[valid], reduction="sum"
+                                torch.sigmoid(logits[valid]),
+                                labels[valid],
+                                reduction="sum",
                             )
                         )
 

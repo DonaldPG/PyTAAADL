@@ -312,13 +312,17 @@ Sharpe, and average drawdown, plus run, seed, epoch, JSON configuration, and
 creation time. A year is 252 sessions; annualized profit for both models and BH is
 `(ending value / starting value) ** (1 / years) - 1`. Periods without enough daily
 observations show `-`.
-After each seed, `full-history-epochs.csv` in the run directory contains one
-row per epoch, with UTC report time, run ID, report JSON filename, seed, epoch,
-best-model flags, final model and BH values, and overall `beat_bh_percent`.
+After each epoch, `full-history-epochs.csv` in the parent of the run directory
+receives one row with local report time, run ID, report JSON filename, seed,
+epoch, best-model flags, final model and BH values, and overall
+`beat_bh_percent`.
 It also contains model and BH Sharpe, annualized gain, and average drawdown
-for each of the seven table periods. Gains and drawdowns are decimal fractions;
-unavailable period metrics are empty. Resuming replaces that seed's rows
-rather than duplicating them.
+for each of the seven table periods, plus `beat_BH_pct`, the percentage of the
+21 table metrics where the model exceeds BH. For this comparison, a less
+negative average drawdown is better. Gains and drawdowns are decimal fractions;
+unavailable period metrics are empty and do not count as beating BH. Re-running
+an epoch replaces only that run and seed's matching row rather than duplicating
+it; other runs can share the CSV.
 The plot identifies retrospective repaired marks when enabled. JSON records
 the preprocessing policy, per-symbol repair counts, and individual observed
 fallback events (portfolio, purpose, valuation/source dates, symbol, price,
@@ -449,6 +453,10 @@ a zero risk-free rate and is `null` when the return standard deviation is zero
 or fewer than two monthly returns are available. The CLI also prints the final
 result as JSON on stdout.
 
+Run JSON artifacts, including the manifest and reports, use two-space
+indentation. The append-only `events.jsonl` remains one compact JSON object per
+line.
+
 `training.risk_metric` selects `sortino` (default) or `sharpe` for checkpoint
 selection, adaptive-threshold decisions, and the stdout table. Both ratios are
 still retained in JSONL records.
@@ -521,6 +529,20 @@ Training outputs remain under the configured external artifact root, defaulting 
 ```text
 ../pyTAAA_runs/rl-mode/<run-id>/
 ```
+
+To use a differently named folder beneath `../pyTAAA_runs`, pass its relative
+name during training:
+
+```bash
+uv run pytaaadl-rl train \
+  --config rl-experiment-Pp75.toml \
+  --artifact-root prove_above_p55
+```
+
+This writes to `../pyTAAA_runs/prove_above_p55/<run-id>/`; without
+`--artifact-root`, training uses the configured `../pyTAAA_runs/rl-mode`.
+The training override is a relative folder name, not a replacement absolute
+path.
 
 Each run records:
 

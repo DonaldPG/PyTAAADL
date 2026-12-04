@@ -176,7 +176,7 @@ def _predict_selection(
                 dtype=torch.float32,
             )
         logits = trainer.model.forward_logits(normalized, context.to(trainer.device))
-        probabilities = torch.sigmoid(logits)
+        probabilities = logits.clamp(0.0, 1.0)
     raw_logits = {
         symbol: float(logit)
         for symbol, logit in zip(

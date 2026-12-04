@@ -282,7 +282,7 @@ def test_calibration_metrics_are_inference_only_and_measure_coverage() -> None:
     assert trainer.checkpoint_hash() == before
 
 
-def test_calibration_selects_by_logits_after_probability_and_exclusion_filters(monkeypatch) -> None:
+def test_calibration_selects_by_clipped_logits_after_exclusion_filter(monkeypatch) -> None:
     trainer = ReinforceTrainer(
         StockSelectionPolicy(),
         TrainingConfig(seed=4, number_stocks=2, commission_bps=0.0, slippage_bps=0.0),
@@ -315,7 +315,7 @@ def test_calibration_selects_by_logits_after_probability_and_exclusion_filters(m
 
     monkeypatch.setattr(training, "rebalance", capture)
     trainer.evaluate_calibration(((decision,),), minimum_selection_probability=0.5)
-    assert selected == [("BBB", "CCC")]
+    assert selected == [("AAA", "BBB")]
 
 
 def test_fixed_seed_reproduces_training_and_checkpoint_hash() -> None:

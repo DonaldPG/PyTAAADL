@@ -29,18 +29,18 @@ def test_probability_ties_are_broken_by_symbol() -> None:
     assert selection.symbols == ("AAA", "ZZZ")
 
 
-def test_logits_rank_saturated_probabilities_and_respect_threshold() -> None:
+def test_clipped_scores_rank_directly_without_raw_logit_tiebreaking() -> None:
     prediction = ProbabilityPrediction(
         {"AAA": 1.0, "BBB": 1.0, "CCC": 1.0, "DDD": 1.0, "LOW": 0.5},
         model_version="fixture",
         logits={"AAA": 20.0, "BBB": 28.0, "CCC": 24.0, "DDD": 28.0, "LOW": 99.0},
     )
     selection = select_probabilities(prediction, list(prediction.probabilities), number_stocks=3)
-    assert selection.symbols == ("BBB", "DDD", "CCC")
+    assert selection.symbols == ("AAA", "BBB", "CCC")
     assert selection.probabilities == (1.0, 1.0, 1.0)
 
 
-def test_logits_preserve_ordinary_probability_order() -> None:
+def test_logits_do_not_reorder_clipped_scores() -> None:
     prediction = ProbabilityPrediction(
         {"A": 0.6, "B": 0.8, "C": 0.7},
         model_version="fixture",

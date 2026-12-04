@@ -182,7 +182,10 @@ class RunManifest:
 
 
 def atomic_write_json(path: str | Path, value: Mapping[str, Any]) -> None:
-    atomic_write_bytes(path, canonical_json(value) + b"\n")
+    encoded = json.dumps(
+        value, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
+    atomic_write_bytes(path, encoded + b"\n")
 
 
 def atomic_write_bytes(path: str | Path, data: bytes) -> None:

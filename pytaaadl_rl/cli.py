@@ -55,7 +55,15 @@ def build_parser() -> argparse.ArgumentParser:
     baseline.set_defaults(handler=_baseline)
 
     train = commands.add_parser("train", parents=[common], help="train a policy run")
-    train.add_argument("--artifact-root", type=Path)
+    train.add_argument(
+        "--artifact-root",
+        type=Path,
+        metavar="NAME",
+        help=(
+            "artifact folder name beneath the configured artifact root's parent; "
+            "defaults to the configured root"
+        ),
+    )
     train.add_argument("--resume", metavar="RUN_ID")
     train.add_argument("--recover-lock", action="store_true")
     train.add_argument("--recover-failed", action="store_true")
@@ -127,11 +135,21 @@ def _baseline(args: argparse.Namespace) -> dict[str, Any]:
 def _train(args: argparse.Namespace) -> dict[str, Any]:
     config = _resolved(args)
     if args.artifact_root is not None:
+        requested = args.artifact_root.expanduser()
+        if requested.is_absolute():
+            raise ConfigError("--artifact-root must be a relative folder name")
+        base = config.artifacts.root.parent
+        root = (base / requested).resolve()
+        if root == base or not root.is_relative_to(base):
+            raise ConfigError(
+                "--artifact-root must name a folder beneath "
+                f"the configured artifact base: {base}"
+            )
         config = replace(
             config,
             artifacts=replace(
                 config.artifacts,
-                root=args.artifact_root.expanduser().resolve(),
+                root=root,
             ),
         )
     return train_run(
