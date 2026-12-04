@@ -1025,6 +1025,16 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
     stdout = capsys.readouterr().out
+    progress_total = len(expected_epochs) + 1
+    assert (
+        f"full-history: seed=0 [{'#' * 0}{'-' * 24}] "
+        f"0/{progress_total} preparing"
+    ) in stdout
+    assert (
+        f"full-history: seed=0 [{'#' * 24}] "
+        f"{progress_total}/{progress_total} complete"
+    ) in stdout
+    assert "full-history: seed=0 " + "[" in stdout
     rows = [line for line in stdout.splitlines() if line.strip().startswith("0  ")]
     assert len(rows) == 6
     assert rows[2].split()[7] == "100"

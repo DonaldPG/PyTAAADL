@@ -780,6 +780,20 @@ def _training_table_row(
     )
 
 
+def _full_history_progress(
+    seed: int, completed: int, total: int, phase: str, *, width: int = 24
+) -> str:
+    if total < 1:
+        raise ValueError("full-history progress total must be positive")
+    completed = min(max(completed, 0), total)
+    filled = int(round(width * completed / total))
+    return (
+        f"full-history: seed={seed} "
+        f"[{'#' * filled}{'-' * (width - filled)}] "
+        f"{completed}/{total} {phase}"
+    )
+
+
 def _formatted_progress_metrics(
     policy_metrics: dict[str, Any],
     benchmark_metrics: dict[str, Any],
@@ -1472,7 +1486,15 @@ def train_run(
                     reports = {}
                     calibration_epoch = int(best_record["epoch"])
                     development_epoch = int(best_development_record["epoch"])
-                    for record in sorted(seed_records, key=lambda item: int(item["epoch"])):
+                    ordered_records = sorted(
+                        seed_records, key=lambda item: int(item["epoch"])
+                    )
+                    progress_total = len(ordered_records) + 1
+                    print(
+                        _full_history_progress(seed, 0, progress_total, "preparing"),
+                        flush=True,
+                    )
+                    for completed, record in enumerate(ordered_records, start=1):
                         epoch = int(record["epoch"])
                         checkpoint_path = run_dir / str(record["path"])
                         if file_sha256(checkpoint_path) != record["sha256"]:
@@ -1497,8 +1519,26 @@ def train_run(
                             run_dir, manifest.run_id, seed, [report],
                             calibration_epoch, development_epoch,
                         )
+                        print(
+                            _full_history_progress(
+                                seed,
+                                completed,
+                                progress_total,
+                                f"backtested epoch {epoch}",
+                            ),
+                            flush=True,
+                        )
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
+                    print(
+                        _full_history_progress(
+                            seed,
+                            len(ordered_records),
+                            progress_total,
+                            "creating plot",
+                        ),
+                        flush=True,
+                    )
                     combine_full_history_reports(
                         run_dir, history, reports[development_epoch], config, manifest.run_id,
                         seed, calibration_epoch, development_epoch,
@@ -1513,6 +1553,12 @@ def train_run(
                             report for epoch, report in reports.items()
                             if epoch not in {calibration_epoch, development_epoch}
                         ],
+                    )
+                    print(
+                        _full_history_progress(
+                            seed, progress_total, progress_total, "complete"
+                        ),
+                        flush=True,
                     )
                 except (AccountingError, MarketDataError, OSError) as exc:
                     history = {"status": "unavailable", "reason": str(exc)}
