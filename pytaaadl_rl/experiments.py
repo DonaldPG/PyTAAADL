@@ -905,6 +905,7 @@ def train_run(
             manifest.software_status = "running"
             append_event(run_dir, {"event": "training_started"})
             save_manifest(run_dir, manifest)
+            print(f"artifact_dir: {run_dir.resolve()}", flush=True)
             print(
                 f"train: run {manifest.run_id}, device={config.training.device}; preparing data",
                 file=sys.stderr, flush=True,
@@ -940,37 +941,7 @@ def train_run(
                     "after validation and is not a walk-forward or deployment-like estimate."
                 )
             save_manifest(run_dir, manifest)
-            withheld = choose_withheld_symbols(
-                panel,
-                config.training.withheld_stock_fraction,
-                config.training.seed,
-            )
             pseudo = PseudoPricePanel.from_market_panel(panel, train_mask)
-            training, training_meta = build_training_decisions(
-                panel,
-                config,
-                pseudo=pseudo,
-                permitted=train_mask,
-                feature_permitted=training_feature_mask,
-                withheld=withheld,
-            )
-            if not training:
-                raise MarketDataError(
-                    "no eligible training decisions remain after split and warmup"
-                )
-            split_at = max(1, int(len(training) * 0.8))
-            calibration_start = split_at
-            if split_at >= len(training):
-                # A small synthetic run may have one decision in calibration.
-                split_at = max(1, len(training) - 1)
-                calibration_start = split_at
-            strict_train = training[:split_at]
-            calibration = training[calibration_start:]
-            if not strict_train or calibration_start >= len(training):
-                raise MarketDataError("nonempty calibration slice could not be formed")
-            normalizer = FeatureNormalizer.fit(
-                [decision.stock_features for decision in strict_train]
-            )
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
             from .environment import AccountingError
             from .full_history import (
@@ -1053,8 +1024,58 @@ def train_run(
             seed_metrics: dict[str, dict[str, Any]] = {}
             primary_loss = None
             all_seeds = tuple(dict.fromkeys(config.training.seeds))
+            seed_training_summary: dict[int, dict[str, Any]] = {}
             table_started = False
             for seed in all_seeds:
+                withheld = choose_withheld_symbols(
+                    panel,
+                    config.training.withheld_stock_fraction,
+                    seed,
+                )
+                training, training_meta = build_training_decisions(
+                    panel,
+                    config,
+                    pseudo=pseudo,
+                    permitted=train_mask,
+                    feature_permitted=training_feature_mask,
+                    withheld=withheld,
+                )
+                if not training:
+                    raise MarketDataError(
+                        f"seed {seed} has no eligible training decisions "
+                        "after split and warmup"
+                    )
+                split_at = max(1, int(len(training) * 0.8))
+                calibration_start = split_at
+                if split_at >= len(training):
+                    # A small synthetic run may have one decision in calibration.
+                    split_at = max(1, len(training) - 1)
+                    calibration_start = split_at
+                strict_train = training[:split_at]
+                calibration = training[calibration_start:]
+                if not strict_train or calibration_start >= len(training):
+                    raise MarketDataError(
+                        f"seed {seed} has no nonempty calibration slice"
+                    )
+                normalizer = FeatureNormalizer.fit(
+                    [decision.stock_features for decision in strict_train]
+                )
+                seed_training_summary[seed] = {
+                    "withheld_symbols": list(withheld),
+                    "training_decisions": len(strict_train),
+                    "calibration_decisions": len(training) - split_at,
+                    "training_first_decision": training_meta[0]["decision_date"],
+                    "training_last_decision": training_meta[split_at - 1][
+                        "decision_date"
+                    ],
+                    "training_last_information_date": max(
+                        max(
+                            training_meta[index]["endpoint_date"],
+                            training_meta[index]["next_fill_date"],
+                        )
+                        for index in range(split_at)
+                    ),
+                }
                 seed_config = replace(trainer_config, seed=seed)
                 trainer = ReinforceTrainer(
                     StockSelectionPolicy(config.training.convolution_mode),
@@ -1160,6 +1181,24 @@ def train_run(
                             raise ArtifactError(
                                 "checkpoint config hash is incompatible"
                             )
+                        checkpoint_withheld = payload.get("withheld_symbols")
+                        if (
+                            checkpoint_withheld is not None
+                            and tuple(checkpoint_withheld) != withheld
+                        ):
+                            raise ArtifactError(
+                                f"checkpoint withheld symbols are incompatible "
+                                f"for seed {seed}"
+                            )
+                        if (
+                            checkpoint_withheld is None
+                            and seed != config.training.seed
+                            and config.training.withheld_stock_fraction > 0.0
+                        ):
+                            raise ArtifactError(
+                                "legacy checkpoint does not record per-seed "
+                                "withheld symbols; start a new run"
+                            )
                         trainer.load_checkpoint(payload)
                         random.setstate(payload["python_rng_state"])
                         np.random.set_state(payload["numpy_rng_state"])
@@ -1252,6 +1291,7 @@ def train_run(
                             "scheduler_state_dict": None,
                             "run_id": manifest.run_id,
                             "threshold_percent": current_threshold,
+                            "withheld_symbols": list(withheld),
                         }
                     )
                     checkpoint_name = f"seed-{seed}-epoch-{epoch:05d}.pt"
@@ -1281,6 +1321,7 @@ def train_run(
                         "next_threshold_percent": next_threshold,
                         "best_policy_risk": best_policy_risk,
                         "threshold_epochs_since_high": threshold_epochs_since_high,
+                        "withheld_symbols": list(withheld),
                     }
                     if selected:
                         for record in seed_records:
@@ -1390,7 +1431,11 @@ def train_run(
                         calibration = threshold_training[calibration_start:]
                 if best_record is None:
                     reason = f"seed {seed} has no checkpoint with a finite calibration score"
-                    seed_metrics[str(seed)] = {"status": "skipped", "reason": reason}
+                    seed_metrics[str(seed)] = {
+                        "status": "skipped",
+                        "reason": reason,
+                        "withheld_symbols": list(withheld),
+                    }
                     append_event(run_dir, {"event": "seed_skipped", "seed": seed, "reason": reason})
                     print(f"train: skipping {reason}", file=sys.stderr, flush=True)
                     continue
@@ -1413,6 +1458,7 @@ def train_run(
                     )),
                     "training_decisions": len(strict_train),
                     "calibration": best_record["calibration"],
+                    "withheld_symbols": list(withheld),
                 }
                 history: dict[str, Any]
                 development_history: dict[str, Any] | None = None
@@ -1424,6 +1470,8 @@ def train_run(
                         )
                     shared_inputs = prepare_full_history_inputs(panel, config)
                     reports = {}
+                    calibration_epoch = int(best_record["epoch"])
+                    development_epoch = int(best_development_record["epoch"])
                     for record in sorted(seed_records, key=lambda item: int(item["epoch"])):
                         epoch = int(record["epoch"])
                         checkpoint_path = run_dir / str(record["path"])
@@ -1433,14 +1481,22 @@ def train_run(
                         report = report_full_history(
                             panel, config, trainer, run_dir, manifest.run_id,
                             seed, epoch, prepared_inputs=shared_inputs, render_plot=False,
+                            target_threshold_percent=float(
+                                record.get(
+                                    "threshold_percent",
+                                    _initial_threshold_percent(config),
+                                )
+                            ),
                         )
                         if report["status"] != "completed":
                             raise MarketDataError(
                                 f"full-history report unavailable for epoch {epoch}: {report['reason']}"
                             )
                         reports[epoch] = report
-                    calibration_epoch = int(best_record["epoch"])
-                    development_epoch = int(best_development_record["epoch"])
+                        write_full_history_csv(
+                            run_dir, manifest.run_id, seed, [report],
+                            calibration_epoch, development_epoch,
+                        )
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
                     combine_full_history_reports(
@@ -1457,10 +1513,6 @@ def train_run(
                             report for epoch, report in reports.items()
                             if epoch not in {calibration_epoch, development_epoch}
                         ],
-                    )
-                    write_full_history_csv(
-                        run_dir, manifest.run_id, seed, list(reports.values()),
-                        calibration_epoch, development_epoch,
                     )
                 except (AccountingError, MarketDataError, OSError) as exc:
                     history = {"status": "unavailable", "reason": str(exc)}
@@ -1487,22 +1539,24 @@ def train_run(
                     )
                 if seed == config.training.seed:
                     primary_loss = seed_metrics[str(seed)]
+            primary_seed_summary = seed_training_summary[config.training.seed]
             manifest.split.update({
-                "withheld_symbols": list(withheld),
                 "train_sessions": int(train_mask.sum()),
                 "validation_sessions": int(validation_mask.sum()),
                 "holdout_sessions": int(holdout_mask.sum()),
-                "training_decisions": len(strict_train),
-                "calibration_decisions": len(training) - split_at,
-                "training_first_decision": training_meta[0]["decision_date"],
-                "training_last_decision": training_meta[split_at - 1]["decision_date"],
-                "training_last_information_date": max(
-                    max(
-                        training_meta[index]["endpoint_date"],
-                        training_meta[index]["next_fill_date"],
-                    )
-                    for index in range(split_at)
-                ),
+                "training_decisions": primary_seed_summary["training_decisions"],
+                "calibration_decisions": primary_seed_summary[
+                    "calibration_decisions"
+                ],
+                "training_first_decision": primary_seed_summary[
+                    "training_first_decision"
+                ],
+                "training_last_decision": primary_seed_summary[
+                    "training_last_decision"
+                ],
+                "training_last_information_date": primary_seed_summary[
+                    "training_last_information_date"
+                ],
                 "embargo_sessions": config.strategy.horizon_sessions,
             })
             final_losses = [
@@ -1530,7 +1584,7 @@ def train_run(
                     if primary_loss is not None
                     else None
                 ),
-                "training_decisions": len(strict_train),
+                "training_decisions": primary_seed_summary["training_decisions"],
             }
             manifest.software_status = "completed"
             manifest.economic_assessment = "not_assessed"

@@ -19,6 +19,7 @@ from pytaaadl_rl.artifacts import (
     run_lock,
     save_manifest,
 )
+from pytaaadl_rl import cli
 from pytaaadl_rl.cli import build_parser
 from pytaaadl_rl.config import (
     ConfigError,
@@ -113,6 +114,52 @@ def test_cli_help_lists_operational_commands() -> None:
     assert "recommend" in help_text
     assert "report" in help_text
     assert "sample-configs" in help_text
+
+
+@pytest.mark.parametrize("folder", [None, Path("prove_above_p55")])
+def test_train_artifact_root_is_beneath_configured_base(
+    tmp_path, monkeypatch, folder,
+) -> None:
+    config_path = tmp_path / "experiment.toml"
+    config_path.write_text(
+        """
+[data]
+hdf5_path = "market.h5"
+symbols_path = "symbols.txt"
+
+[artifacts]
+root = "../pyTAAA_runs/rl-mode"
+""".strip(),
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args([
+        "train", "--config", str(config_path),
+        *([] if folder is None else ["--artifact-root", str(folder)]),
+    ])
+    captured = {}
+    monkeypatch.setattr(
+        cli, "train_run", lambda config, **kwargs: captured.setdefault("config", config) or {}
+    )
+
+    cli._train(args)
+
+    base = (tmp_path.parent / "pyTAAA_runs").resolve()
+    expected_name = folder if folder is not None else Path("rl-mode")
+    assert captured["config"].artifacts.root == base / expected_name
+
+
+@pytest.mark.parametrize("folder", [Path("/tmp/artifacts"), Path("..")])
+def test_train_artifact_root_cannot_escape_configured_base(
+    tmp_path, monkeypatch, folder,
+) -> None:
+    args = build_parser().parse_args([
+        "train", "--config", str(tmp_path / "missing.toml"),
+        "--artifact-root", str(folder),
+    ])
+    config = _config(tmp_path)
+    monkeypatch.setattr(cli, "_resolved", lambda _args: config)
+    with pytest.raises(ConfigError, match="artifact-root"):
+        cli._train(args)
 
 
 def test_synthetic_audit_reports_coverage_and_repeat_exclusions(tmp_path) -> None:
@@ -534,7 +581,7 @@ def test_progress_comparison_uses_full_basket_and_historical_policy_features(
     assert policy["last_fill_date"] == basket["last_fill_date"]
 
 
-def test_inference_ranks_logits_after_scoping_eligible_symbols(
+def test_inference_ranks_clipped_scores_after_scoping_eligible_symbols(
     tmp_path, synthetic_panel, monkeypatch
 ) -> None:
     config = _config(tmp_path)
@@ -553,7 +600,7 @@ def test_inference_ranks_logits_after_scoping_eligible_symbols(
         synthetic_panel.dates[2], ("AAPL", "NVDA", "TSLA"),
         prepared_decision=decision,
     )
-    assert selection.ordered_symbols == ("TSLA", "NVDA")
+    assert selection.ordered_symbols == ("AAPL", "NVDA")
     assert selection.probabilities == (1.0, 1.0)
     empty_selection = evaluation._predict_selection(
         trainer, synthetic_panel, config, synthetic_panel.dates[1],
@@ -651,6 +698,7 @@ def test_training_emits_epoch_inference_comparison(
     assert "selection_coverage" in calibration
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 1
     captured = capsys.readouterr()
+    assert f"artifact_dir: {(Path(output['artifact_dir'])).resolve()}" in captured.out
     assert "training:" in captured.out
     assert "seed" in captured.out
     assert "policy_value=110" not in captured.err
@@ -704,7 +752,7 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             config.training, device="cpu",
             seeds=(0, 1) if mode in {"mixed_calibration", "mixed_resume"} else (0,),
             seed=0, epochs=6,
-            withheld_stock_fraction=0.0, risk_metric=risk_metric,
+            withheld_stock_fraction=0.5, risk_metric=risk_metric,
         ),
     )
     decision = TrainingDecision(
@@ -749,8 +797,12 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
 
     shared = []
 
-    def report(_panel, _config, trainer, run_dir, _run_id, seed, epoch, *, prepared_inputs, render_plot):
+    def report(
+        _panel, _config, trainer, run_dir, _run_id, seed, epoch, *,
+        prepared_inputs, render_plot, target_threshold_percent,
+    ):
         assert not render_plot
+        assert isinstance(target_threshold_percent, float)
         if mode == "unavailable_report" and epoch == 4:
             return {"status": "unavailable", "reason": "missing prices"}
         shared.append(prepared_inputs)
@@ -851,6 +903,22 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             output = experiments.train_run(config)
         run_dir = Path(output["artifact_dir"])
         manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert "withheld_symbols" not in manifest["split"]
+        for seed in config.training.seeds:
+            expected_withheld = list(
+                experiments.choose_withheld_symbols(
+                    synthetic_panel, config.training.withheld_stock_fraction, seed
+                )
+            )
+            assert (
+                output["metrics"]["seed_metrics"][str(seed)]["withheld_symbols"]
+                == expected_withheld
+            )
+            assert all(
+                item["withheld_symbols"] == expected_withheld
+                for item in manifest["checkpoints"]
+                if item["seed"] == seed
+            )
         first_records = [item for item in manifest["checkpoints"] if item["seed"] == 0]
         assert [item["epoch"] for item in first_records] == list(range(1, 7))
         assert not any(item["selected"] for item in first_records)
@@ -901,9 +969,26 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         output = experiments.train_run(config)
     run_dir = Path(output["artifact_dir"])
     manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert "withheld_symbols" not in manifest["split"]
+    for seed in config.training.seeds:
+        expected_withheld = list(
+            experiments.choose_withheld_symbols(
+                synthetic_panel, config.training.withheld_stock_fraction, seed
+            )
+        )
+        assert (
+            output["metrics"]["seed_metrics"][str(seed)]["withheld_symbols"]
+            == expected_withheld
+        )
+        assert all(
+            item["withheld_symbols"] == expected_withheld
+            for item in manifest["checkpoints"]
+            if item["seed"] == seed
+        )
     if mode == "unavailable_report":
         assert reported == [1, 2, 3]
-        assert not combined and not csv_reports
+        assert not combined
+        assert csv_reports == [(0, ["1.json"], 3, 6), (0, ["2.json"], 3, 6), (0, ["3.json"], 3, 6)]
         assert "epoch 4: missing prices" in output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
         return
     if mode == "undefined_development":
@@ -933,7 +1018,9 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     assert reported == expected_epochs
     assert all(value is shared[0] for value in shared)
     assert combined == [("3.json", "6.json", 0, 3, 6, ["1.json", "2.json", "4.json", "5.json"])]
-    assert csv_reports == [(0, [f"{epoch}.json" for epoch in expected_epochs], 3, 6)]
+    assert csv_reports == [
+        (0, [f"{epoch}.json"], 3, 6) for epoch in expected_epochs
+    ]
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
