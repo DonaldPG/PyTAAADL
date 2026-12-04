@@ -145,7 +145,64 @@ Result-preservation constraint: with the explicit 2004-2020/2021-2023
 walk-forward configuration, the train, validation, purge, and feature
 permission masks must be bit-for-bit identical before and after this change.
 
-### 3.3. Remove the non-recommended leave-year-out runtime
+### 3.3. Remove the training-level `seed` primary-model concept
+
+Training produces a run hierarchy:
+
+```text
+run_id
+  seed
+    epoch/checkpoint
+```
+
+Every seed is an independent repetition. The current scalar `training.seed`
+also acts as an implicit “primary” checkpoint, but it does not supervise the
+other seeds and provides no information that cannot be stated more clearly
+after training. It should therefore be removed from the training schema
+rather than replaced by an implicit `seeds[0]` rule.
+
+Recommended contract:
+
+1. Training TOMLs contain `seeds = [...]` only. That list identifies the
+   independent repetitions to train.
+2. Training artifacts contain results and summaries per seed and per epoch.
+3. Run-level metrics may aggregate completed seeds, but must not duplicate the
+   loss or metrics of one seed as if it represented the whole run.
+4. `evaluate` and `report` operate across the available checkpoints, or accept
+   an explicit seed/epoch filter.
+5. Any operation that emits a trading decision must resolve exactly one
+   checkpoint through an explicit `run_id`, `seed`, and `epoch`.
+6. If a later UI or named selection policy chooses “best” or “latest,” the
+   resolved seed and epoch must be written into its output. It must not be
+   inferred solely from list order.
+7. RNG uses that are genuinely global and not part of a trained model should
+   receive an explicitly named seed in the relevant command or config, rather
+   than reuse a model seed.
+
+Do not retain `seed` merely for compatibility or default it to `seeds[0]`.
+List order is not a scientifically meaningful model-selection policy. Future
+detailed design should decide whether the non-training commands take
+`--run-id --seed --epoch` directly, or load a named selection manifest that
+resolves to those values, while preserving the same exact checkpoint identity.
+
+This change removes the need for:
+
+- `seed must be included in seeds`;
+- primary-seed loss/metrics in `manifest.metrics`;
+- primary-seed split/decision metadata that may differ from another withheld
+  symbol set;
+- fallback checkpoint selection using `config.training.seed`;
+- implicit recommendation selection; and
+- use of `training.seed` for baseline, sample-config, or automatic-split
+  randomness unless a separate operation-specific seed is intentionally
+  introduced.
+
+Result-preservation constraint: training calculations for every value already
+present in `seeds` must remain unchanged. Artifact identity and top-level
+manifest summaries are expected to change because the implicit primary-seed
+contract is being removed.
+
+### 3.4. Remove the non-recommended leave-year-out runtime
 
 `leave-year-out` intentionally trains on dates after the evaluation year and
 is labelled as a non-temporal diagnostic. Only two of the 34 local run
@@ -166,7 +223,7 @@ This is intentionally a separate phase because it removes a runtime option,
 not merely an old artifact reader. It should be implemented only after
 checking the two local diagnostic runs' consumers.
 
-### 3.4. Remove old checkpoint-hash projections
+### 3.5. Remove old checkpoint-hash projections
 
 Current locations:
 
@@ -200,7 +257,7 @@ For current checkpoints, training a fixed model and loading it for inference
 must produce identical logits and selections. Device portability remains
 supported; old objective/schema inference does not.
 
-### 3.5. Remove checkpoint-policy and scoring migration markers
+### 3.6. Remove checkpoint-policy and scoring migration markers
 
 Current locations:
 
@@ -225,7 +282,7 @@ Do not remove the `selected` checkpoint record flag without replacing it with
 one explicit selected-epoch selection. That flag is current behavior, not
 legacy compatibility.
 
-### 3.6. Require complete per-seed checkpoint metadata
+### 3.7. Require complete per-seed checkpoint metadata
 
 Current locations:
 
@@ -254,7 +311,7 @@ The per-seed `withheld_symbols` list must remain authoritative at
 `metrics.seed_metrics["<seed>"].withheld_symbols`. No run-level
 `split.withheld_symbols` compatibility field should be restored.
 
-### 3.7. Require current recommendation dates
+### 3.8. Require current recommendation dates
 
 Current location:
 
@@ -276,7 +333,7 @@ Result-preservation constraint: current manifests must reject recommendations
 at the same pre-training or within-training dates before and after the
 simplification.
 
-### 3.8. Remove old compatibility fixtures and tests
+### 3.9. Remove old compatibility fixtures and tests
 
 Current fixtures:
 
@@ -297,7 +354,7 @@ Do not delete deterministic disabled-objective parity tests that compare the
 current implementation against a current, independently calculated result.
 Only remove tests whose purpose is to prove obsolete files still load.
 
-### 3.9. Collapse the transitional stateful backtest callback API
+### 3.10. Collapse the transitional stateful backtest callback API
 
 Current location:
 
@@ -380,6 +437,8 @@ mechanism:
    expectations in normal test assertions, not generated binary artifacts.
 4. Inventory and record the two local `leave-year-out` runs before deciding
    whether to remove that diagnostic mode.
+5. Document the intended run/seed/epoch selector for `evaluate`, `report`,
+   and `recommend` before changing artifacts.
 
 ### Phase 1: Introduce the artifact cutoff
 
@@ -391,6 +450,10 @@ mechanism:
    `unsupported manifest/checkpoint schema; rerun with the current code`.
 6. Verify that current-schema completed runs still evaluate, recommend, and
    resume as expected.
+7. Remove `training.seed`, all primary-seed aggregate fields, and the
+   `seed must be included in seeds` rule. Recommendation must no longer
+   select a checkpoint without an explicit or explicitly resolved
+   run/seed/epoch identity.
 
 This phase changes artifact support but no model, selection, or accounting
 calculations.
@@ -399,7 +462,8 @@ calculations.
 
 1. Require explicit year bounds.
 2. Remove `validation_year`, automatic year sampling, and the legacy split
-   helpers.
+   helpers. Any future automatic configuration search receives a command-level
+   seed instead of borrowing a model seed.
 3. Make `_split_masks` accept only a `SplitWindow`.
 4. Update `sample-configs` and docs for explicit-bound configurations.
 5. Remove old split reconstruction tests.
@@ -465,6 +529,8 @@ After the plan is implemented:
 - one current config-hash calculation exists;
 - split masks have one input path;
 - every checkpoint belongs to one explicit seed and withheld-symbol set;
+- no scalar training-level seed implies a primary model;
+- trading recommendations identify the resolved run, seed, and epoch;
 - old artifacts fail clearly instead of being reinterpreted; and
 - supported walk-forward training and evaluation calculations remain
   unchanged.
