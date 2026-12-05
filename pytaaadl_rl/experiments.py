@@ -1476,6 +1476,17 @@ def train_run(
                 }
                 history: dict[str, Any]
                 development_history: dict[str, Any] | None = None
+                if not (config.artifacts.seed_backtest_plot or config.artifacts.epoch_backtest_plots):
+                    history = {
+                        "status": "skipped",
+                        "reason": "full-history backtesting disabled by artifact settings",
+                    }
+                    seed_metrics[str(seed)]["full_history"] = history
+                    append_event(run_dir, {"event": "full_history_report", "seed": seed, **history})
+                    print(f"full-history report skipped for seed={seed}: {history['reason']}", flush=True)
+                    if seed == config.training.seed:
+                        primary_loss = seed_metrics[str(seed)]
+                    continue
                 shared_inputs = None
                 try:
                     if best_development_record is None:
@@ -1486,12 +1497,20 @@ def train_run(
                     reports = {}
                     calibration_epoch = int(best_record["epoch"])
                     development_epoch = int(best_development_record["epoch"])
+                    split_overlay = (
+                        panel.dates,
+                        split_overlay_masks(
+                            train_mask, validation_mask, training_feature_mask,
+                            validation_feature_mask, config.strategy.lookback_sessions,
+                        ),
+                    )
                     ordered_records = sorted(
                         seed_records, key=lambda item: int(item["epoch"])
                     )
                     progress_total = len(ordered_records) + 1
                     print(
                         _full_history_progress(seed, 0, progress_total, "preparing"),
+                        end="\r",
                         flush=True,
                     )
                     for completed, record in enumerate(ordered_records, start=1):
@@ -1502,7 +1521,9 @@ def train_run(
                         trainer.load_checkpoint(_load_checkpoint(checkpoint_path), inference_only=True)
                         report = report_full_history(
                             panel, config, trainer, run_dir, manifest.run_id,
-                            seed, epoch, prepared_inputs=shared_inputs, render_plot=False,
+                            seed, epoch, prepared_inputs=shared_inputs,
+                            render_plot=config.artifacts.epoch_backtest_plots,
+                            split_overlay=split_overlay,
                             target_threshold_percent=float(
                                 record.get(
                                     "threshold_percent",
@@ -1526,34 +1547,42 @@ def train_run(
                                 progress_total,
                                 f"backtested epoch {epoch}",
                             ),
+                            end="\r",
                             flush=True,
                         )
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
+                    combined_plot = (
+                        run_dir / f"full-history-seed-{seed}-all-epochs.png"
+                        if config.artifacts.seed_backtest_plot else None
+                    )
                     print(
                         _full_history_progress(
                             seed,
                             len(ordered_records),
                             progress_total,
-                            "creating plot",
+                            "creating plot" if config.artifacts.seed_backtest_plot
+                            else "finalizing reports",
                         ),
+                        end="\r",
                         flush=True,
                     )
                     combine_full_history_reports(
                         run_dir, history, reports[development_epoch], config, manifest.run_id,
                         seed, calibration_epoch, development_epoch,
-                        split_overlay=(
-                            panel.dates,
-                            split_overlay_masks(
-                                train_mask, validation_mask, training_feature_mask,
-                                validation_feature_mask, config.strategy.lookback_sessions,
-                            ),
-                        ),
+                        split_overlay=split_overlay,
+                        render_plot=config.artifacts.seed_backtest_plot,
+                        plot_path=combined_plot,
                         other_reports=[
                             report for epoch, report in reports.items()
                             if epoch not in {calibration_epoch, development_epoch}
                         ],
                     )
+                    if combined_plot is not None:
+                        if config.artifacts.epoch_backtest_plots:
+                            history["combined_plot"] = combined_plot.name
+                        else:
+                            history["plot"] = combined_plot.name
                     print(
                         _full_history_progress(
                             seed, progress_total, progress_total, "complete"

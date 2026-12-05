@@ -397,6 +397,73 @@ def test_full_history_report_backtests_plots_and_scores(tmp_path, history_panel,
     assert result["bh"]["final_value"] == report["bh_values"][-1]
 
 
+@pytest.mark.parametrize("combined", [False, True])
+def test_epoch_plots_use_their_own_histograms_and_keep_comparison_json(
+    tmp_path, history_panel, monkeypatch, combined,
+):
+    config = load_config()
+    config = replace(
+        config,
+        strategy=replace(config.strategy, lookback_sessions=2, number_stocks=2),
+    )
+    plotted = []
+    original_plot = full_history._plot
+
+    def capture_plot(*args, **kwargs):
+        plotted.append((args, kwargs))
+        original_plot(*args, **kwargs)
+
+    def select(probability, panel, _config, decision_date, fill_date, eligible, **_kwargs):
+        selection = lexicographic_top_k(
+            eligible, 2, decision_date=decision_date, fill_date=fill_date,
+        )
+        return replace(
+            selection, eligible_probabilities={symbol: probability for symbol in eligible},
+        )
+
+    monkeypatch.setattr(full_history, "_plot", capture_plot)
+    monkeypatch.setattr(full_history, "_predict_selection", select)
+    inputs = full_history.prepare_full_history_inputs(history_panel, config)
+    reports = [
+        full_history.report_full_history(
+            history_panel, config, probability, tmp_path, "fixture", 3, epoch,
+            prepared_inputs=inputs, target_threshold_percent=threshold,
+        )
+        for epoch, probability, threshold in ((1, 0.01, 0.5), (2, 0.9, 1.5))
+    ]
+    epoch_images = [(tmp_path / report["plot"]).read_bytes() for report in reports]
+    combined_path = tmp_path / "full-history-seed-3-all-epochs.png"
+    full_history.combine_full_history_reports(
+        tmp_path, reports[0], reports[1], config, "fixture", 3, 1, 2,
+        render_plot=combined, plot_path=combined_path if combined else None,
+    )
+    expected_names = [
+        "full-history-seed-3-epoch-00001.png",
+        "full-history-seed-3-epoch-00002.png",
+    ]
+    if combined:
+        expected_names.append(combined_path.name)
+        assert combined_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert plotted[-1][1]["json_path"] == tmp_path / reports[0]["data"]
+    assert sorted(path.name for path in tmp_path.glob("*.png")) == sorted(expected_names)
+    assert len(plotted) == 2 + int(combined)
+    assert [(tmp_path / report["plot"]).read_bytes() for report in reports] == epoch_images
+    for (args, kwargs), report, epoch, probability, threshold in zip(
+        plotted[:2], reports, (1, 2), (0.01, 0.9), (0.5, 1.5), strict=True,
+    ):
+        data = json.loads((tmp_path / report["data"]).read_text())
+        assert args[0].name == report["plot"]
+        assert args[7] == epoch
+        assert kwargs["target_threshold_percent"] == threshold
+        assert kwargs["probability_history"] == [
+            (date.fromisoformat(month["fill_date"]), month["eligible_probabilities"])
+            for month in data["months"]
+        ]
+        assert any(probability in values.values() for _, values in kwargs["probability_history"])
+        assert (tmp_path / report["plot"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert json.loads((tmp_path / reports[0]["data"]).read_text())["development_comparison"]["epoch"] == 2
+
+
 @pytest.mark.parametrize("same_epoch", [False, True])
 def test_combined_plot_is_only_png_and_contains_both_summaries(
     tmp_path, history_panel, monkeypatch, same_epoch,

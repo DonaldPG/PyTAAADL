@@ -56,3 +56,5 @@ adaptive_threshold_maximum = 2.0
 [artifacts]
 root = "../pyTAAA_runs/rl-mode"
 holdout_approved = false
+seed_backtest_plot = true
+epoch_backtest_plots = false
