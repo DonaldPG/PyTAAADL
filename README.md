@@ -236,8 +236,8 @@ uv run pytaaadl-rl train --config rl-experiment.toml
 
 #### Exploratory full-history report
 
-After each seed finishes training, the selected checkpoint is used for a
-read-only backtest across all stocks and dates in the loaded price panel,
+After each seed finishes training, its checkpoints are used for read-only
+backtests across all stocks and dates in the loaded price panel,
 including the training, validation, withheld-stock, and locked-holdout data.
 It does not change training or checkpoint selection. The result is exploratory
 and is neither an out-of-sample backtest nor an independent holdout evaluation.
@@ -288,22 +288,37 @@ nor a stale fallback permits a buy. Impermissible retention, missing execution
 data, or a holding without an allowed observed quote makes the report
 explicitly unavailable. This fallback does not apply outside this report.
 
-The run directory contains `full-history-seed-<seed>-epoch-<epoch>.png`
-and a matching JSON file with daily values and monthly comparisons. The
-calibration-selected epoch's single PNG compares its history, the best
-development-score checkpoint's history, and BH. Labels identify both epochs;
-if they are the same, their curves overlap. The companion JSON includes the
-development model's daily values and metrics. Every epoch also has its own
-JSON report, but no separate PNG. Other epoch histories appear as thin,
-unlabeled gray lines behind the two best histories.
+`[artifacts].seed_backtest_plot` defaults to `true`, and
+`[artifacts].epoch_backtest_plots` defaults to `false`. They can be enabled
+independently:
+
+- The seed plot compares the calibration-selected epoch, the best
+  development-score checkpoint, and BH, with other epochs as thin gray lines.
+  Labels identify the two selected epochs; if they are the same, their curves
+  overlap.
+- Each epoch plot shows that epoch's traded portfolio and BH, with a lower
+  histogram based on that epoch's eligible probabilities.
+- When both are enabled, each epoch is backtested only once and its results
+  are shared. When both are disabled, the exploratory full-history backtests
+  and their JSON, CSV rows, and plots are skipped; ordinary training and
+  validation backtests still run. The report status is `skipped`.
+
+The run directory uses `full-history-seed-<seed>-epoch-<epoch>.png` for each
+epoch plot, with a zero-padded epoch number, and matching per-epoch JSON
+reports with daily values and monthly comparisons. The summary plot is
+`full-history-seed-<seed>-all-epochs.png` and references the calibration JSON,
+which also contains the development comparison. More plots increase reporting
+time and disk usage. Both settings can also be supplied via
+`--set artifacts.<setting>=true` or `false`.
+
 Yellow and blue bars show the resolved training and validation session masks,
 including the training horizon purge. Darker bars mark up to one configured
 lookback of permitted history preceding each interval; validation history may
 overlap training when the overlap policy is enabled. Bars are clipped to the
 displayed dates. Existing PNGs are not updated automatically.
-Below the table, the plot repeats the full-history summary printed for each
-checkpoint, using actual account values. For display
-only, the plot scales all three histories to start at $10,000; the simulation, JSON,
+Below the table, the combined plot repeats the full-history summary printed for
+the selected checkpoints, using actual account values. For display
+only, plots scale histories to start at $10,000; the simulation, JSON,
 and stdout retain the configured starting value and actual whole-share results.
 The plot uses fixed logarithmic limits of 7,000 to 10 billion, so normalized
 values outside that range are clipped. It shows trailing 1, 2, 3, 5, 10, 15, and
@@ -663,6 +678,8 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `convolution_mode` | `causal` for no-future-context convolution or `same` for symmetric padding |
 | `split_mode` | `leave-year-out` or `walk-forward` |
 | `holdout_approved` | required locked-holdout permission |
+| `seed_backtest_plot` | create the combined exploratory full-history PNG per seed (default `true`) |
+| `epoch_backtest_plots` | create separate exploratory full-history PNGs per epoch (default `false`) |
 
 Unknown TOML keys are rejected. Relative paths resolve from the TOML file directory.
 

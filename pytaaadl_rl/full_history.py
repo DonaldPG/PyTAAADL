@@ -503,6 +503,7 @@ def _plot(
     probability_history: Sequence[tuple[date, Mapping[str, float]]] = (),
     target_horizon_sessions: int | None = None,
     target_threshold_percent: float | None = None,
+    json_path: Path | None = None,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
@@ -662,7 +663,7 @@ def _plot(
     ax.tick_params(axis="x", labelbottom=False)
 
     created = local_timestamp()
-    json_path = path.with_suffix(".json").resolve()
+    json_path = (json_path or path.with_suffix(".json")).resolve()
     if summary is not None:
         fig.text(0.08, 0.19, "full-history exploratory:\n" + "\n".join(summary),
                  fontsize=8, va="top")
@@ -677,6 +678,8 @@ def combine_full_history_reports(
     config: ExperimentConfig, run_id: str, seed: int,
     calibration_epoch: int, development_epoch: int,
     *, other_reports: Sequence[dict[str, Any]] = (),
+    render_plot: bool = True,
+    plot_path: Path | None = None,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
@@ -706,28 +709,30 @@ def combine_full_history_reports(
                 or history.shape != values.shape):
             raise MarketDataError("full-history comparison dates, BH values or value shapes differ")
         other_histories.append(history)
-    _plot(
-        run_dir / calibration["plot"],
-        [date.fromisoformat(item) for item in calibration_data["dates"]],
-        values, bh, config, run_id, seed, calibration_epoch,
-        calibration_data["beat_bh_percent"], development=dev_values,
-        development_epoch=development_epoch,
-        summary=(
-            format_full_history_summary("best devel score", seed, development_epoch, development_data),
-            format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
-        ),
-        other_histories=other_histories,
-        probability_history=[
-            (
-                date.fromisoformat(month["fill_date"]),
-                month.get("eligible_probabilities", {}),
-            )
-            for month in calibration_data.get("months", ())
-        ],
-        target_horizon_sessions=calibration_data.get("target_horizon_sessions"),
-        target_threshold_percent=calibration_data.get("target_threshold_percent"),
-        split_overlay=split_overlay,
-    )
+    if render_plot:
+        _plot(
+            plot_path or run_dir / calibration["plot"],
+            [date.fromisoformat(item) for item in calibration_data["dates"]],
+            values, bh, config, run_id, seed, calibration_epoch,
+            calibration_data["beat_bh_percent"], development=dev_values,
+            development_epoch=development_epoch,
+            summary=(
+                format_full_history_summary("best devel score", seed, development_epoch, development_data),
+                format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
+            ),
+            other_histories=other_histories,
+            probability_history=[
+                (
+                    date.fromisoformat(month["fill_date"]),
+                    month.get("eligible_probabilities", {}),
+                )
+                for month in calibration_data.get("months", ())
+            ],
+            target_horizon_sessions=calibration_data.get("target_horizon_sessions"),
+            target_threshold_percent=calibration_data.get("target_threshold_percent"),
+            json_path=calibration_path,
+            split_overlay=split_overlay,
+        )
     calibration_data["development_comparison"] = {
         "epoch": development_epoch,
         "traded_values": development_data["traded_values"],

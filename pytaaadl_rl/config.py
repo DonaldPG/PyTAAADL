@@ -80,6 +80,8 @@ class TrainingRuntimeConfig:
 class ArtifactsConfig:
     root: Path
     holdout_approved: bool = False
+    seed_backtest_plot: bool = True
+    epoch_backtest_plots: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,8 @@ DEFAULTS = {
     "artifacts": {
         "root": "../pyTAAA_runs/rl-mode",
         "holdout_approved": False,
+        "seed_backtest_plot": True,
+        "epoch_backtest_plots": False,
     },
 }
 
@@ -146,6 +150,8 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
     if name in {
         "fractional_shares",
         "holdout_approved",
+        "seed_backtest_plot",
+        "epoch_backtest_plots",
         "deterministic",
         "adaptive_threshold_enabled",
         "preprocess_backtest_prices",

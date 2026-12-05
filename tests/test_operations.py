@@ -108,6 +108,33 @@ def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
             load_config(source)
 
 
+def test_backtest_plot_config_defaults_round_trips_and_is_strict(tmp_path):
+    config = _config(tmp_path)
+    assert config.artifacts.seed_backtest_plot is True
+    assert config.artifacts.epoch_backtest_plots is False
+    source = tmp_path / "plot.toml"
+    source.write_text("[artifacts]\nseed_backtest_plot = false\nepoch_backtest_plots = true\n")
+    enabled = load_config(source)
+    assert enabled.artifacts.seed_backtest_plot is False
+    assert enabled.artifacts.epoch_backtest_plots is True
+    assert load_config(source, overrides=["artifacts.epoch_backtest_plots=false"]).artifacts.epoch_backtest_plots is False
+    destination = tmp_path / "round-trip.toml"
+    write_config_toml(enabled, destination)
+    assert load_config(destination).artifacts == enabled.artifacts
+    payload = config_dict(enabled)
+    assert config_from_dict(payload).artifacts.epoch_backtest_plots is True
+    assert config_from_dict(payload).artifacts.seed_backtest_plot is False
+    payload["artifacts"].pop("epoch_backtest_plots")
+    payload["artifacts"].pop("seed_backtest_plot")
+    assert config_from_dict(payload).artifacts.epoch_backtest_plots is False
+    assert config_from_dict(payload).artifacts.seed_backtest_plot is True
+    for key in ("seed_backtest_plot", "epoch_backtest_plots"):
+        for value in ('"true"', "1", "0.0"):
+            source.write_text(f"[artifacts]\n{key} = {value}\n")
+            with pytest.raises(ConfigError, match="must be boolean"):
+                load_config(source)
+
+
 def test_cli_help_lists_operational_commands() -> None:
     help_text = build_parser().format_help()
     assert "audit" in help_text
@@ -755,6 +782,7 @@ def test_calibration_sortino_score_compresses_risk_but_sharpe_is_unchanged() -> 
 @pytest.mark.parametrize("mode", [
     "normal", "resume", "legacy", "missing_epoch", "undefined_calibration",
     "mixed_calibration", "mixed_resume", "undefined_development", "unavailable_report",
+    "epoch_plots", "both_plots", "no_plots",
 ])
 def test_training_saves_every_epoch_and_selects_calibration_and_development_highs(
     tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
@@ -762,6 +790,11 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     config = _config(tmp_path)
     config = replace(
         config,
+        artifacts=replace(
+            config.artifacts,
+            seed_backtest_plot=mode not in {"epoch_plots", "no_plots"},
+            epoch_backtest_plots=mode in {"epoch_plots", "both_plots"},
+        ),
         training=replace(
             config.training, device="cpu",
             seeds=(0, 1) if mode in {"mixed_calibration", "mixed_resume"} else (0,),
@@ -810,12 +843,22 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     combined = []
 
     shared = []
+    prepared = []
+    original_prepare = full_history.prepare_full_history_inputs
+
+    def prepare(*args, **kwargs):
+        prepared.append(True)
+        return original_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(full_history, "prepare_full_history_inputs", prepare)
 
     def report(
         _panel, _config, trainer, run_dir, _run_id, seed, epoch, *,
-        prepared_inputs, render_plot, target_threshold_percent,
+        prepared_inputs, render_plot, target_threshold_percent, split_overlay,
     ):
-        assert not render_plot
+        assert render_plot == (mode in {"epoch_plots", "both_plots"})
+        assert split_overlay[0] == synthetic_panel.dates
+        np.testing.assert_array_equal(split_overlay[1][0], mask)
         assert isinstance(target_threshold_percent, float)
         if mode == "unavailable_report" and epoch == 4:
             return {"status": "unavailable", "reason": "missing prices"}
@@ -839,7 +882,11 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     monkeypatch.setattr(full_history, "report_full_history", report)
 
     def combine(_run_dir, calibration, development, _config, _run_id, seed, cal_epoch,
-                dev_epoch, *, other_reports, split_overlay):
+                dev_epoch, *, other_reports, split_overlay, render_plot, plot_path):
+        assert render_plot == (mode != "epoch_plots")
+        assert plot_path == (
+            None if mode == "epoch_plots" else _run_dir / f"full-history-seed-{seed}-all-epochs.png"
+        )
         overlay_dates, overlay_masks = split_overlay
         assert overlay_dates == synthetic_panel.dates
         np.testing.assert_array_equal(overlay_masks[0], mask)
@@ -1012,6 +1059,12 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
         )
         return
+    if mode == "no_plots":
+        assert not prepared and not reported and not combined and not csv_reports
+        assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
+        assert output["metrics"]["seed_metrics"]["0"]["full_history"]["status"] == "skipped"
+        assert "full-history report skipped" in capsys.readouterr().out
+        return
     events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
     progress = [item for item in events if item["event"] == "epoch_backtest"]
     expected_highs = [False, True, False, True, False, True]
@@ -1030,8 +1083,17 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
     assert output["metrics"]["seed_metrics"]["0"]["best_development_epoch"] == 6
     assert reported == expected_epochs
+    assert len(prepared) == 1
     assert all(value is shared[0] for value in shared)
     assert combined == [("3.json", "6.json", 0, 3, 6, ["1.json", "2.json", "4.json", "5.json"])]
+    if mode == "both_plots":
+        assert output["metrics"]["seed_metrics"]["0"]["full_history"]["combined_plot"] == (
+            "full-history-seed-0-all-epochs.png"
+        )
+    elif mode != "epoch_plots":
+        assert output["metrics"]["seed_metrics"]["0"]["full_history"]["plot"] == (
+            "full-history-seed-0-all-epochs.png"
+        )
     assert csv_reports == [
         (0, [f"{epoch}.json"], 3, 6) for epoch in expected_epochs
     ]
