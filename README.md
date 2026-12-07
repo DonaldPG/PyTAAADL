@@ -11,12 +11,16 @@ PyTAAADL is an educational research project for studying monthly stock selection
 The `experiment/rl-mode` implementation:
 
 - trains a shared neural network to estimate, for each eligible stock, the probability that its return will exceed a configured threshold;
-- selects up to `K` stocks with the highest probabilities strictly above the configured minimum probability;
+- optionally adds a cross-sectional RankNet objective so higher realized-return stocks learn higher relative logits;
+- selects up to `K` strictly qualifying stocks by model logit;
 - permits cash to replace any unfilled stock slots;
 - uses whole shares and retains rounding remainder as cash;
 - optimizes a cost-aware monthly portfolio policy with PyTorch REINFORCE;
-- validates on omitted years and randomly withheld stocks;
+- validates on chronological development windows and randomly withheld stocks,
+  with leave-year-out available as a non-temporal diagnostic;
 - reserves the final two complete years as a locked holdout;
+- saves every epoch checkpoint and selects reproducible calibration and
+  development high points independently;
 - records deterministic configurations, checkpoints, metrics, and reports; and
 - supports reproducible model-portfolio forward testing without placing real orders.
 
@@ -64,6 +68,9 @@ Sampled experiment configurations choose between both modes. The selected mode i
 Training uses:
 
 - masked binary cross-entropy on threshold labels;
+- optional RankNet pairwise loss on raw logits, controlled by
+  `relative_score_weight`, using same-date realized horizon gains to teach
+  cross-sectional ordering;
 - Plackett-Luce sampling without replacement during training exploration;
 - REINFORCE with discounted return-to-go;
 - an exponential moving-average reward baseline;
@@ -102,6 +109,31 @@ Training also applies:
 
 Raw prices remain in the simulator because they are required for whole-share counts, fills, costs, and account values; only return-like features enter the neural network.
 
+### Training and validation windows
+
+`split_mode = "walk-forward"` is the default research split. The project
+configuration uses explicit `train_start_year`, `train_end_year`,
+`val_start_year`, and `val_end_year` bounds. Training is purged from validation
+and holdout labels by the configured horizon, and the final two complete panel
+years remain locked.
+
+`validation_lookback_policy` controls whether validation features may use known
+historical sessions that overlap the training period:
+
+- `"overlap"` is the default and permits point-in-time historical context;
+- `"disjoint"` restricts validation feature history to the validation window,
+  explicitly skipping early decisions that cannot form the complete lookback.
+
+The fit-time normalizer, optimizer updates, and labels remain restricted to the
+strict training portion. Validation features are inference-only. If explicit
+bounds are omitted, `validation_year = 0` selects an eligible development year
+from the development set using the run seed; a nonzero year selects that year.
+
+`split_mode = "leave-year-out"` remains available for robustness experiments,
+but it may train on dates after the validation year and is identified in
+manifests and CLI output as a non-temporal diagnostic rather than a
+walk-forward or deployment-like estimate.
+
 ### Pseudo-price protection
 
 Leave-year-out validation and other purged runs must not splice raw prices across omitted years. Development backtests convert each permitted contiguous segment into a pseudo-price path by chaining its daily returns from a base value of 100. Features and labels still depend on original, contiguous history. No fill, reward, feature window, label interval, or account transition crosses an omitted segment.
@@ -132,6 +164,7 @@ pytaaadl_rl/
   evaluation.py  evaluation, baselines, reports, and recommendations
   experiments.py split construction and multi-seed training
   features.py    point-in-time features, labels, and eligibility
+  full_history.py exploratory full-history backtests, plots, and CSVs
   policy.py      PyTorch encoder and Plackett-Luce sampling
   selection.py   strict probability filtering and top-K selection
   splits.py      purged segments and pseudo-price construction
@@ -234,6 +267,41 @@ Run the configured multi-seed experiment:
 uv run pytaaadl-rl train --config rl-experiment.toml
 ```
 
+Training supports deterministic continuation and interrupted-run recovery:
+
+```bash
+uv run pytaaadl-rl train \
+  --config rl-experiment.toml \
+  --resume <run-id>
+
+uv run pytaaadl-rl train \
+  --config rl-experiment.toml \
+  --resume <run-id> \
+  --recover-lock
+```
+
+Resume is accepted only when the resolved configuration, run identity,
+checkpoint policy, random states, withheld symbols, and completed epoch
+sequence are compatible. `--recover-lock` removes a stale lock only for a
+running manifest; pair it with `--resume <run-id>` when continuing an
+interrupted run. `--recover-failed` recreates a failed run only when no
+checkpoints exist. Recovery does not silently reinterpret incompatible
+checkpoints.
+
+The branch can also create deterministic sampled TOML variants from a base
+configuration:
+
+```bash
+uv run pytaaadl-rl sample-configs \
+  --base rl-experiment.toml \
+  --count 10 \
+  --output ../pyTAAA_configs
+```
+
+Sampling covers lookback and horizon lengths, return threshold, stock count,
+eligible development year, withheld-stock fraction, and causal versus same
+convolution. It excludes the locked holdout from selectable development years.
+
 #### Exploratory full-history report
 
 After each seed finishes training, its checkpoints are used for read-only
@@ -293,9 +361,9 @@ explicitly unavailable. This fallback does not apply outside this report.
 independently:
 
 - The seed plot compares the calibration-selected epoch, the best
-  development-score checkpoint, and BH, with other epochs as thin gray lines.
-  Labels identify the two selected epochs; if they are the same, their curves
-  overlap.
+  development-score checkpoint, the highest `beat_BH2` epoch (green dotted
+  line), and BH, with other epochs as thin gray lines. Labels identify the
+  highlighted epochs; if they are the same, their curves overlap.
 - Each epoch plot shows that epoch's traded portfolio and BH, with a lower
   histogram based on that epoch's eligible probabilities.
 - When both are enabled, each epoch is backtested only once and its results
@@ -307,7 +375,7 @@ The run directory uses `full-history-seed-<seed>-epoch-<epoch>.png` for each
 epoch plot, with a zero-padded epoch number, and matching per-epoch JSON
 reports with daily values and monthly comparisons. The summary plot is
 `full-history-seed-<seed>-all-epochs.png` and references the calibration JSON,
-which also contains the development comparison. More plots increase reporting
+which also contains the development and best `beat_BH2` comparisons. More plots increase reporting
 time and disk usage. Both settings can also be supplied via
 `--set artifacts.<setting>=true` or `false`.
 
@@ -317,19 +385,30 @@ lookback of permitted history preceding each interval; validation history may
 overlap training when the overlap policy is enabled. Bars are clipped to the
 displayed dates. Existing PNGs are not updated automatically.
 Below the table, the combined plot repeats the full-history summary printed for
-the selected checkpoints, using actual account values. For display
-only, plots scale histories to start at $10,000; the simulation, JSON,
-and stdout retain the configured starting value and actual whole-share results.
+the selected checkpoints and adds the best `beat_BH2` epoch; all three lines
+include `beat_BH2` and use actual account values. Per-epoch and per-seed PNGs
+have the same dimensions and plot layout. For display
+only, plots scale histories to start at $10,000; the title's final traded value
+is also normalized. The simulation, JSON, CSV, and stdout retain the configured
+starting value and actual whole-share results.
+The full-history benchmark excludes any candidate without a valid raw fill
+quote on that month's fill date. If fewer than 15 candidates remain executable,
+the benchmark goes all cash for that month instead of inventing a quote.
+Date grids use labeled, heavier lines every four calendar years and lighter
+lines for intervening years on both the main plot and histogram.
 The plot uses fixed logarithmic limits of 7,000 to 10 billion, so normalized
 values outside that range are clipped. It shows trailing 1, 2, 3, 5, 10, 15, and
-20-year metrics for each model and BH: annualized profit,
+20-year metrics for the calibration, development, and best `beat_BH2` epochs
+and BH: annualized profit,
 Sharpe, and average drawdown, plus run, seed, epoch, JSON configuration, and
 creation time. A year is 252 sessions; annualized profit for both models and BH is
 `(ending value / starting value) ** (1 / years) - 1`. Periods without enough daily
 observations show `-`.
 After each epoch, `full-history-epochs.csv` in the parent of the run directory
-receives one row with local report time, run ID, report JSON filename, seed,
-epoch, best-model flags, final model and BH values, and overall
+receives one row with local report time, run ID, report JSON filename, absolute
+backtest PNG path, the configured strategy, training and validation years, and
+adaptive-threshold parameters,
+seed, epoch, best-model flags, final model and BH values, and overall
 `beat_bh_percent`.
 It also contains model and BH Sharpe, annualized gain, and average drawdown
 for each of the seven table periods, plus `beat_BH_pct`, the percentage of the
@@ -337,7 +416,9 @@ for each of the seven table periods, plus `beat_BH_pct`, the percentage of the
 negative average drawdown is better. Gains and drawdowns are decimal fractions;
 unavailable period metrics are empty and do not count as beating BH. Re-running
 an epoch replaces only that run and seed's matching row rather than duplicating
-it; other runs can share the CSV.
+it; other runs can share the CSV. When epoch plots are disabled, the path is
+filled with the shared seed plot after it is created; until then it is empty.
+Existing rows from the previous CSV schema are retained with empty new fields.
 The plot identifies retrospective repaired marks when enabled. JSON records
 the preprocessing policy, per-symbol repair counts, and individual observed
 fallback events (portfolio, purpose, valuation/source dates, symbol, price,
@@ -361,9 +442,92 @@ Drawdowns are negative, so a less negative drawdown is higher. Sortino with no
 negative daily returns is treated as zero for this comparison. The percentage
 is points divided by three times the number of compared periods, not by the
 number of BH stocks; monthly candidate and actual holding counts are in JSON.
+After all epoch reports complete for a seed, stdout also prints the epoch with
+the highest `beat_BH2` and its percentage (`beat_BH_pct` in report JSON).
+Ties select the largest final traded value; a further tie selects the earliest
+epoch. This is a post-training exploratory summary,
+not a live validation metric, and does not change checkpoint selection.
 The final partial period is included if it has enough observations. Sharpe and
 Sortino use `sqrt(252)` annualization and zero risk-free return. Sharpe is unavailable when daily
 returns have no variation.
+
+#### What happens during each epoch
+
+One **epoch** is one pass over the training decisions for one seed. The
+trainer groups contiguous episodes into batches and updates the model after
+each batch, so an epoch can contain several optimizer steps. Episodes are
+never split to satisfy a batch size.
+
+An **episode** is a consecutive set of monthly training decisions within one
+unbroken permitted price segment. The episode restarts at the configured
+initial value, all cash, and zero prior turnover. A boundary created by purged
+or omitted dates starts a new episode so that its reward path cannot bridge a
+missing interval.
+
+For each month inside an episode:
+
+1. The policy scores the eligible stocks and samples an action without
+   replacement for training. Sampling uses a zero probability threshold so
+   the model receives exploratory portfolio actions.
+2. The simulator executes that action with whole shares, cash, commissions,
+   slippage, and impact.
+3. It holds the resulting portfolio until the next monthly fill date. The
+   monthly reward is the natural-log account growth from the value after the
+   rebalance to the value immediately before the next rebalance:
+
+```text
+monthly reward = log(next pre-trade account value / post-trade account value)
+```
+
+4. The discounted monthly rewards are converted to return-to-go, so an
+   action is judged by the monthly rewards that follow it as well as the
+   immediate result. Return-to-go is centered for the batch and compared with
+   an exponential-moving-average reward baseline to form an advantage.
+5. The policy-gradient reward also receives one episode-level risk bonus. The
+   episode's monthly log rewards imply its terminal growth multiple; that
+   multiple is combined with annualized Sharpe or Sortino, compressed with a
+   signed `log1p`, scaled by `risk_adjusted_objective_weight`, and added to every
+   decision's return-to-go in that episode. Thus the reward is not based only
+   on the final portfolio value: it also favors a stronger risk-adjusted path.
+6. REINFORCE updates the policy from those advantages. Masked probability BCE
+   and optional RankNet ranking loss are trained in the same update, but they
+   are auxiliary learning objectives, not portfolio rewards.
+
+After those training updates, the epoch is evaluated without changing model
+weights:
+
+- a deterministic chronological calibration slice is scored to determine
+  whether this epoch becomes the best calibration checkpoint;
+- an inference-only development-window backtest is compared with the
+  equal-weight basket;
+- a checkpoint and its optimizer/resume state are saved; and
+- when enabled, validation results can change the adaptive label threshold for
+  the next epoch.
+
+This is broadly aligned with, but not identical to, the research goal of
+maximizing final value while reducing drawdowns and preferring consistent
+returns:
+
+- terminal growth and cost-aware monthly account growth reward higher final
+  value;
+- Sharpe discourages overall return volatility, while Sortino focuses on
+  downside returns;
+- neither metric directly penalizes maximum drawdown, path length of a
+  drawdown, or occasional concentrated gains; and
+- the current action is stock selection rather than a separately learned
+  decision to hold zero or partial equity exposure. Training normally fills
+  `K` sampled positions because every positive sigmoid probability participates
+  in exploration, while deterministic inference may hold cash because of the
+  configured score cutoff.
+
+Consequently, the implemented reward can support the desired tradeoff but is
+not a complete bear-market exposure objective. Point-in-time market state, a
+learnable cash/partial-exposure action, stock-versus-cash targets, and an
+explicit bounded drawdown penalty are research proposals, not implemented
+features. See
+[Bear-market training strategies](docs/plans/2026-12-03__bear-market-training-strategies.md)
+and
+[Plan: improve bear-market performance](docs/plans/2026-12-04__bear-market-downside-learning-plan.md).
 
 #### Understanding training seeds
 
@@ -476,7 +640,15 @@ line.
 selection, adaptive-threshold decisions, and the stdout table. Both ratios are
 still retained in JSONL records.
 
-Epoch progress is also emitted as an aligned `training:` table on stdout.
+Epoch progress is also emitted as an aligned `training:` table on stdout,
+with compact multi-line column headers and an underline separator.
+The headers are reprinted before each seed's first epoch row, including when
+resuming training; seeds with no remaining epochs produce no training table.
+The fixed validation window is printed before training, not repeated in each
+epoch row; validation metadata remains in JSONL records.
+Unavailable-fill counts remain in JSONL records, not table columns. A warning
+on stderr identifies the seed, epoch, and policy/basket counts when either
+count is nonzero.
 Account values and calibration scores in human-readable output are truncated
 to whole numbers with thousands separators, and risk ratios use three decimal places. The JSONL
 record retains the full-precision numeric fields and adds the human-readable
@@ -498,13 +670,12 @@ prevent resuming. Saving every checkpoint and evaluating every epoch after
 each seed increases storage, report generation time, and the number of JSON
 files; full-history reports remain exploratory, including holdout dates.
 
-The REINFORCE loss also receives a log-compressed episode-level advantage bonus based on
-terminal account growth multiplied by the selected annualized risk metric.
-The configured `risk_adjusted_objective_weight` scales this bonus; set it to
-zero for the original return-to-go-only policy-gradient behavior. The bonus is
-transformed with a signed logarithm to prevent a raw account-value times ratio
-term from dominating the optimizer. This training bonus is unchanged by the
-square-root checkpoint and calibration scoring change.
+The episode-level risk bonus described above is distinct from checkpoint
+scoring. The configured `risk_adjusted_objective_weight` scales the training
+bonus; set it to zero for return-to-go-only policy-gradient behavior. The bonus
+uses signed-log compression, while development and calibration checkpoint
+scoring use the value-times-risk formulas described below. Changing the
+checkpoint scoring formula does not change this training bonus.
 
 For a proposed alternative that caps Sortino's optimization contribution at 3
 while retaining raw diagnostics, see
@@ -676,7 +847,14 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `maximum_repeated_sessions_per_month` | repeated-price exclusion limit |
 | `seeds` | configured deterministic training seeds |
 | `convolution_mode` | `causal` for no-future-context convolution or `same` for symmetric padding |
-| `split_mode` | `leave-year-out` or `walk-forward` |
+| `relative_score_weight` | optional cross-sectional RankNet loss weight |
+| `train_start_year`, `train_end_year`, `val_start_year`, `val_end_year` | explicit chronological training and validation bounds |
+| `validation_lookback_policy` | `overlap` for causal historical context or `disjoint` for validation-window-only features |
+| `split_mode` | `walk-forward` by default; `leave-year-out` is a non-temporal diagnostic |
+| `risk_metric` | `sortino` or `sharpe` for checkpoint selection and adaptive decisions |
+| `risk_adjusted_objective_weight` | weight of the episode-level risk-adjusted growth bonus |
+| `adaptive_threshold_*` | optional per-seed threshold schedule, increments, patience, and bounds |
+| `preprocess_backtest_prices` | retrospectively repair full-history report marks in memory; never rewrite quote data |
 | `holdout_approved` | required locked-holdout permission |
 | `seed_backtest_plot` | create the combined exploratory full-history PNG per seed (default `true`) |
 | `epoch_backtest_plots` | create separate exploratory full-history PNGs per epoch (default `false`) |
@@ -701,9 +879,14 @@ The test suite uses synthetic fixtures and does not require the external 348 MB 
 - threshold selection, ties, and all-cash portfolios;
 - whole-share and transaction-cost conservation;
 - leakage-safe splits and label intervals;
+- explicit walk-forward windows and validation-lookback policies;
 - deterministic PyTorch behavior;
+- cross-sectional RankNet ordering and checkpoint compatibility;
 - Plackett-Luce sampling and action-dependent REINFORCE rewards;
-- manifests, resume behavior, CLI validation, and multi-seed evaluation.
+- all-epoch checkpoint selection, manifests, resume behavior, CLI validation,
+  and multi-seed evaluation; and
+- full-history reports, plots, CSV summaries, preprocessing, and bounded
+  quote fallback.
 
 ## Data and research limitations
 
@@ -752,6 +935,11 @@ Do not combine the RL environment with the legacy dependency assumptions without
 
 - [RL implementation plan](docs/plans/rl-stock-selection-plan.md)
 - [Agent review and implementation-readiness log](docs/plans/rl-plan-agent-review.md)
+- [Chronological training-window implementation](docs/plans/2026-12-02__chronological-training-windows.md)
+- [Cross-sectional relative-reward implementation](docs/plans/2026-12-02__cross-sectional-relative-reward.md)
+- [Full-history preprocessing plan](docs/plans/2026-12-01__temporary-plot-price-preprocessing.md)
+- [Long-running RL research plan](docs/plans/long-running-rl-training-plan.md)
+- [Additional implemented plans and research proposals](docs/plans)
 - [Session summaries](docs/sessions)
 - [Configuration](rl-experiment.toml)
 

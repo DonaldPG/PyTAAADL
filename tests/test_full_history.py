@@ -92,6 +92,113 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
     assert bh == pytest.approx([250_000, 125_000])
 
 
+def test_plot_titles_holdings_and_legends_use_requested_layout(tmp_path, monkeypatch):
+    from matplotlib.axes import Axes
+
+    original_set_title = Axes.set_title
+    original_legend = Axes.legend
+    titles = []
+    legends = []
+    texts = []
+
+    def capture_set_title(ax, label, *args, **kwargs):
+        titles.append(label)
+        return original_set_title(ax, label, *args, **kwargs)
+
+    def capture_legend(ax, *args, **kwargs):
+        legends.append(kwargs.get("loc"))
+        return original_legend(ax, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "set_title", capture_set_title)
+    monkeypatch.setattr(Axes, "legend", capture_legend)
+    original_text = Axes.text
+
+    def capture_text(ax, x, y, text, *args, **kwargs):
+        texts.append((x, y, text, kwargs))
+        return original_text(ax, x, y, text, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "text", capture_text)
+    full_history._plot(
+        tmp_path / "plot.png",
+        [date(2026, 11, 2), date(2026, 12, 1)],
+        np.array([100_000.0, 110_000.0]),
+        np.array([100_000.0, 105_000.0]),
+        load_config(),
+        "3a1dfd600c956f75",
+        1,
+        89,
+        42.1,
+        beat_bh_period_percent=57.1,
+        holdings=(date(2026, 12, 1), ("XOM", "GOOG", "AMZN")),
+    )
+
+    assert titles == [
+        "Exploratory full-history backtest | run 3a1dfd600c956f75 | seed 1 "
+        "| epoch 89 | beat_BH 42.1% | beat_BH2 57.1% | final $11,000"
+    ]
+    assert legends == ["upper left", "upper left"]
+    holdings_text = next(item for item in texts if item[2].startswith("stock holdings"))
+    assert holdings_text[0] == 0.015
+    assert holdings_text[1] == 1e8
+    assert holdings_text[2] == (
+        "stock holdings 2026-12-01:\nXOM, GOOG, AMZN"
+    )
+    assert holdings_text[3]["fontsize"] >= 12
+
+
+def test_plot_footer_fits_and_png_dimensions_are_constant(tmp_path, monkeypatch):
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
+    from PIL import Image
+
+    tables = []
+    saved = []
+    original_table = Axes.table
+    original_savefig = Figure.savefig
+
+    def capture_table(ax, *args, **kwargs):
+        table = original_table(ax, *args, **kwargs)
+        tables.append(table)
+        return table
+
+    def capture_savefig(fig, *args, **kwargs):
+        saved.append((fig, kwargs["bbox_inches"]))
+        return original_savefig(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "table", capture_table)
+    monkeypatch.setattr(Figure, "savefig", capture_savefig)
+    full_history._plot(
+        tmp_path / "plot.png", [date(2020, 1, 1), date(2020, 1, 2)],
+        np.array([100_000.0, 422_365_329.0]), np.array([100_000.0, 105_000.0]),
+        load_config(), "run", 0, 1, 50.0,
+        summary=("development summary", "calibration summary", "best beat_BH2 summary"),
+        json_path=tmp_path / ("long-directory-" * 20) / "report.json",
+    )
+    full_history._plot(
+        tmp_path / "epoch.png", [date(2020, 1, 1), date(2020, 1, 2)],
+        np.array([100_000.0, 110_000.0]), np.array([100_000.0, 105_000.0]),
+        load_config(), "run", 0, 1, 50.0,
+    )
+    fig, bbox = saved[0]
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    footer = fig.texts[-1]
+    footer_box = footer.get_window_extent(renderer)
+    table_box = tables[0].get_window_extent(renderer)
+    assert footer.get_text().splitlines()[:3] == [
+        "full-history exploratory: development summary", "calibration summary",
+        "best beat_BH2 summary",
+    ]
+    assert len(footer.get_text().splitlines()) >= 5
+    assert footer_box.y1 < table_box.y0
+    assert footer_box.y0 > 0
+    assert footer_box.x1 <= 0.92 * fig.bbox.width
+    assert bbox.height == fig.get_figheight()
+    with Image.open(tmp_path / "plot.png") as combined, Image.open(tmp_path / "epoch.png") as epoch:
+        assert combined.size == epoch.size == (2400, 1800)
+    assert "$42,236,533" in fig.axes[0].get_title()
+
+
 def test_plot_adds_translucent_split_overlay_at_bottom(tmp_path, monkeypatch):
     from matplotlib.axes import Axes
     import matplotlib.dates as mdates
@@ -172,15 +279,20 @@ def test_comparison_plot_displays_annualized_model_returns_and_20_year_metrics(
     tmp_path, monkeypatch,
 ):
     from matplotlib.axes import Axes
+    import matplotlib.dates as mdates
+    from matplotlib.figure import Figure
 
     original_table = Axes.table
     tables = []
+    saved = []
     labels = []
     original_plot = Axes.plot
+    original_savefig = Figure.savefig
 
     def capture_table(ax, *args, **kwargs):
-        tables.append((kwargs["colLabels"], kwargs["cellText"]))
-        return original_table(ax, *args, **kwargs)
+        table = original_table(ax, *args, **kwargs)
+        tables.append((kwargs["colLabels"], kwargs["cellText"], table))
+        return table
 
     def capture_plot(ax, *args, **kwargs):
         labels.append(kwargs["label"])
@@ -188,29 +300,101 @@ def test_comparison_plot_displays_annualized_model_returns_and_20_year_metrics(
 
     monkeypatch.setattr(Axes, "table", capture_table)
     monkeypatch.setattr(Axes, "plot", capture_plot)
+    def capture_savefig(fig, *args, **kwargs):
+        fig.canvas.draw()
+        saved.append(fig)
+        return original_savefig(fig, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture_savefig)
     count = 20 * 252
     dates = [d.date() for d in pd.bdate_range("2000-01-03", periods=count + 1)]
     elapsed_years = np.arange(count + 1) / 252
     calibration = 100_000 * 1.10 ** elapsed_years
     development = 100_000 * 1.05 ** elapsed_years
+    best_bh2 = 100_000 * 1.07 ** elapsed_years
     bh = 100_000 * 1.02 ** elapsed_years
     full_history._plot(
         tmp_path / "comparison.png", dates, calibration, bh,
         load_config(), "fixture", 0, 2, 50.0,
         development=development, development_epoch=69,
+        best_beat_bh=best_bh2, best_beat_bh_epoch=10,
     )
-    assert labels == ["BH", "Best calibration (epoch 2)", "Best development (epoch 69)"]
-    headers, rows = tables[0]
+    assert labels == [
+        "BH", "Best calibration (epoch 2)", "Best development (epoch 69)",
+        "Best beat_BH2 (epoch 10)",
+    ]
+    headers, rows, table = tables[0]
     assert headers == [
-        "Period", "Cal Sharpe", "Cal annual", "Cal avg DD",
-        "Dev Sharpe", "Dev annual", "Dev avg DD",
-        "BH Sharpe", "BH annual", "BH avg DD",
+        "Period", "Cal\nSharpe", "Cal\nannual", "Cal\navg DD",
+        "Dev\nSharpe", "Dev\nannual", "Dev\navg DD",
+        "BH2\nSharpe", "BH2\nannual", "BH2\navg DD",
+        "BH\nSharpe", "BH\nannual", "BH\navg DD",
     ]
     assert rows[0][0] == "20y"
     assert rows[0][2] == "10.0%"
     assert rows[0][5] == "5.0%"
-    assert rows[0][8] == "2.0%"
+    assert rows[0][8] == "7.0%"
+    assert rows[0][11] == "2.0%"
+    fig = saved[0]
+    main_ax, table_ax, histogram_ax = fig.axes[:3]
+    assert [line.get_xdata()[0] for line in table_ax.lines[:4]] == pytest.approx(
+        [1 / 13, 4 / 13, 7 / 13, 10 / 13]
+    )
+    outer_edges = table_ax.lines[-4:]
+    assert all(line.get_linewidth() == 2.0 for line in outer_edges)
+    assert all(line.get_linewidth() > 1.5 for line in outer_edges)
+    assert all(line.get_linewidth() > table[1, 1].get_linewidth() for line in table_ax.lines)
+    assert table[1, 1].get_facecolor() != table[2, 1].get_facecolor()
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    for cell in table.get_celld().values():
+        assert cell.get_text().get_color() == "black"
+        assert cell.get_text().get_fontsize() == 9
+        text_bounds = cell.get_text().get_window_extent(renderer)
+        cell_bounds = cell.get_window_extent(renderer)
+        assert cell_bounds.contains(text_bounds.x0, text_bounds.y0)
+        assert cell_bounds.contains(text_bounds.x1, text_bounds.y1)
+    assert histogram_ax.get_position().y1 == pytest.approx(main_ax.get_position().y0)
+    assert table.get_window_extent(renderer).y1 < histogram_ax.get_window_extent(renderer).y0
+    np.testing.assert_allclose(
+        histogram_ax.yaxis.get_major_locator().tick_values(0, 1)[1:-1],
+        np.arange(0, 1.01, 0.1),
+    )
+    np.testing.assert_allclose(
+        histogram_ax.yaxis.get_minor_locator().tick_values(0, 1)[1:-1],
+        np.arange(0, 1.01, 0.05),
+    )
+    assert isinstance(histogram_ax.xaxis.get_minor_locator(), mdates.YearLocator)
+    major_ticks = histogram_ax.get_xticks()
+    major_years = [mdates.num2date(tick).year for tick in major_ticks]
+    assert len(major_years) >= 4
+    assert all(year % 4 == 0 for year in major_years)
+    assert all(right - left == 4 for left, right in zip(major_years, major_years[1:]))
+    assert [label.get_text() for label in histogram_ax.get_xticklabels()] == [
+        str(year) for year in major_years
+    ]
+    minor_years = [mdates.num2date(tick).year for tick in histogram_ax.get_xticks(minor=True)]
+    assert all(year % 4 != 0 for year in minor_years)
+    assert {2005, 2006, 2007} <= set(minor_years)
+    for axes in (main_ax, histogram_ax):
+        major_grid = axes.xaxis.get_major_ticks()[0].gridline
+        minor_grid = axes.xaxis.get_minor_ticks()[0].gridline
+        assert major_grid.get_visible() and minor_grid.get_visible()
+        assert major_grid.get_linewidth() > minor_grid.get_linewidth()
+        assert major_grid.get_alpha() > minor_grid.get_alpha()
+    assert any(tick.gridline.get_visible() for tick in histogram_ax.xaxis.get_minor_ticks())
+    assert any(tick.gridline.get_visible() for tick in histogram_ax.yaxis.get_minor_ticks())
     assert (tmp_path / "comparison.png").read_bytes().startswith(b"\x89PNG")
+
+
+def test_best_beat_bh_tiebreaks_by_unrounded_final_value_then_earliest_epoch():
+    reports = {
+        1: {"beat_BH_pct": 50.0, "traded": {"final_value": 1_000.99}},
+        2: {"beat_BH_pct": 75.0, "traded": {"final_value": 100.01}},
+        3: {"beat_BH_pct": 75.0, "traded": {"final_value": 100.02}},
+        4: {"beat_BH_pct": 75.0, "traded": {"final_value": 100.02}},
+    }
+    assert max(reports, key=lambda epoch: full_history._best_beat_bh_key(epoch, reports[epoch])) == 3
 
 
 @pytest.mark.parametrize("same_epoch", [False, True])
@@ -222,11 +406,13 @@ def test_combined_report_keeps_both_histories_and_one_benchmark(
         "traded_values": [100.0, 110.0], "bh_values": [100.0, 105.0],
         "traded": {"final_value": 110.0, "sharpe": 1.181},
         "bh": {"final_value": 105.0, "sharpe": 0.858}, "beat_bh_percent": 50.0,
+        "beat_BH_pct": 57.1,
     }
     (tmp_path / "cal.json").write_text(json.dumps(data))
     dev_data = {
         **data, "traded_values": [100.0, 120.0],
         "traded": {"final_value": 120.0, "sharpe": None}, "beat_bh_percent": None,
+        "beat_BH_pct": 66.7,
     }
     (tmp_path / "dev.json").write_text(json.dumps(dev_data))
     plotted = []
@@ -243,26 +429,39 @@ def test_combined_report_keeps_both_histories_and_one_benchmark(
         data["traded_values"] if same_epoch else dev_data["traded_values"]
     )
     np.testing.assert_array_equal(plotted[0][1]["development"], result["development_comparison"]["traded_values"])
+    best_epoch = 2 if same_epoch else 69
+    assert plotted[0][1]["best_beat_bh_epoch"] == best_epoch
+    assert result["beat_BH2_comparison"]["epoch"] == best_epoch
+    assert result["beat_BH2_comparison"]["beat_BH_pct"] == (
+        data["beat_BH_pct"] if same_epoch else dev_data["beat_BH_pct"]
+    )
+    np.testing.assert_array_equal(
+        plotted[0][1]["best_beat_bh"], result["beat_BH2_comparison"]["traded_values"]
+    )
     np.testing.assert_array_equal(plotted[0][0][3], data["bh_values"])
-    development_summary, calibration_summary = plotted[0][1]["summary"]
+    development_summary, calibration_summary, best_summary = plotted[0][1]["summary"]
     assert calibration_summary == (
         "best cali score: seed=0 epoch=2 traded=110 sharpe=1.181 "
-        "BH=105 sharpe=0.858 beat_BH=50.0%"
+        "BH=105 sharpe=0.858 beat_BH=50.0% beat_BH2=57.10%"
     )
     if same_epoch:
         assert development_summary == calibration_summary.replace("best cali score", "best devel score")
     else:
         assert development_summary == (
             "best devel score: seed=0 epoch=69 traded=120 sharpe=- "
-            "BH=105 sharpe=0.858 beat_BH=unavailable"
+            "BH=105 sharpe=0.858 beat_BH=unavailable beat_BH2=66.70%"
         )
+    assert best_summary == (
+        (calibration_summary if same_epoch else development_summary)
+        .replace("best cali score" if same_epoch else "best devel score", "best beat_BH2")
+    )
 
 
 def test_combined_report_rejects_mismatched_benchmark(tmp_path):
     common = {
         "dates": ["2020-01-02", "2020-01-03"],
         "traded_values": [100.0, 110.0], "traded": {"final_value": 110.0},
-        "beat_bh_percent": 50.0,
+        "beat_bh_percent": 50.0, "beat_BH_pct": 57.1,
     }
     (tmp_path / "cal.json").write_text(json.dumps({**common, "bh_values": [100, 105]}))
     (tmp_path / "dev.json").write_text(json.dumps({**common, "bh_values": [100, 106]}))
@@ -274,16 +473,29 @@ def test_combined_report_rejects_mismatched_benchmark(tmp_path):
     assert not (tmp_path / "plot.png").exists()
 
 
-def test_other_epoch_histories_are_thin_unlabeled_and_checked(tmp_path, monkeypatch):
+@pytest.mark.parametrize("best_other", [False, True])
+def test_other_epoch_histories_are_thin_unlabeled_and_checked(tmp_path, monkeypatch, best_other):
     data = {
         "dates": ["2020-01-02", "2020-01-03"],
         "traded_values": [100.0, 110.0], "bh_values": [100.0, 105.0],
         "traded": {"final_value": 110.0, "sharpe": 1.0},
         "bh": {"final_value": 105.0, "sharpe": 0.5}, "beat_bh_percent": 50.0,
+        "beat_BH_pct": 57.1,
     }
-    for name in ("cal", "dev", "other"):
-        (tmp_path / f"{name}.json").write_text(json.dumps(data))
-    reports = [{"data": f"{name}.json", "plot": f"{name}.png"} for name in ("cal", "dev", "other")]
+    for epoch, name in enumerate(("cal", "dev", "other", "other2"), start=1):
+        report_data = {
+            **data, "selected_epoch": epoch,
+            "beat_BH_pct": (
+                75.0 if best_other and name == "other" else 50.0 if name == "other2" else 57.1
+            ),
+            "traded_values": [100.0, 110.0 + epoch],
+            "traded": {"final_value": 110.0 + epoch, "sharpe": 1.0},
+        }
+        (tmp_path / f"{name}.json").write_text(json.dumps(report_data))
+    reports = [
+        {"data": f"{name}.json", "plot": f"{name}.png"}
+        for name in ("cal", "dev", "other", "other2")
+    ]
     from matplotlib.axes import Axes
     original_plot = Axes.plot
     lines = []
@@ -299,9 +511,16 @@ def test_other_epoch_histories_are_thin_unlabeled_and_checked(tmp_path, monkeypa
     )
     assert lines[0]["label"] == "_nolegend_"
     assert lines[0]["linewidth"] < 1
-    assert [line["label"] for line in lines[1:]] == [
+    selected_lines = lines[1:]
+    assert [line["label"] for line in selected_lines] == [
         "BH", "Best calibration (epoch 1)", "Best development (epoch 2)",
+        "Best beat_BH2 (epoch 3)",
     ]
+    assert selected_lines[-1]["color"] == "green"
+    assert selected_lines[-1]["linewidth"] == 2
+    comparison = json.loads((tmp_path / "cal.json").read_text())["beat_BH2_comparison"]
+    assert comparison["epoch"] == 3
+    assert comparison["traded_values"] == [100.0, 113.0]
     (tmp_path / "other.json").write_text(json.dumps({**data, "bh_values": [100, 106]}))
     with pytest.raises(MarketDataError, match="BH values"):
         full_history.combine_full_history_reports(
@@ -318,20 +537,50 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     data = {
         "selected_epoch": 1, "traded_values": model, "bh_values": bh,
         "traded": {"final_value": model[-1]}, "bh": {"final_value": bh[-1]},
-        "beat_bh_percent": 42.8,
+        "beat_bh_percent": 42.8, "beat_BH_pct": 57.1,
     }
     run_dir = tmp_path / "run-id"
     run_dir.mkdir()
     (run_dir / "epoch.json").write_text(json.dumps(data))
-    reports = [{"data": "epoch.json"}]
-    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 1)
-    full_history.write_full_history_csv(run_dir, "other-run", 0, reports, 1, 1)
-    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 2)
+    reports = [{"data": "epoch.json", "plot": "epoch.png"}]
+    config = load_config(overrides=[
+        "strategy.lookback_sessions=126", "strategy.threshold_percent=1.5",
+        "training.train_start_year=2004", "training.train_end_year=2020",
+        "training.val_start_year=2021", "training.val_end_year=2023",
+        "training.adaptive_threshold_enabled=true", "artifacts.epoch_backtest_plots=true",
+    ])
+    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 1, config=config)
+    full_history.write_full_history_csv(run_dir, "other-run", 0, reports, 1, 1, config=config)
+    full_history.write_full_history_csv(run_dir, "run-id", 0, reports, 1, 2, config=config)
     with (tmp_path / "full-history-epochs.csv").open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
+        reader = csv.DictReader(stream)
+        rows = list(reader)
+        fields = reader.fieldnames
+    config_fields = [
+        "lookback_sessions", "horizon_sessions", "threshold_percent",
+        "minimum_selection_probability", "number_stocks", "train_start_year",
+        "train_end_year", "val_start_year", "val_end_year",
+        "adaptive_threshold_enabled", "adaptive_threshold_increase",
+        "adaptive_threshold_decrease", "adaptive_threshold_patience",
+        "adaptive_threshold_minimum",
+    ]
+    assert fields == [
+        "datetime_local", "run_id", "json_file", "backtest_plot_path", *config_fields,
+        "seed", "epoch", "best_calibration", "best_development", "final_value",
+        "bh_final_value", "beat_bh_percent", "beat_BH_pct",
+        *(
+            f"{portfolio}_{metric}_{years}y"
+            for portfolio in ("model", "bh") for years in full_history.REPORT_YEARS
+            for metric in ("sharpe", "annualized_gain", "average_drawdown")
+        ),
+    ]
     assert len(rows) == 2
     row = next(item for item in rows if item["run_id"] == "run-id")
     assert row["run_id"] == "run-id" and row["json_file"] == "epoch.json"
+    assert row["backtest_plot_path"] == str((run_dir / "epoch.png").resolve())
+    for name in config_fields:
+        source = config.strategy if hasattr(config.strategy, name) else config.training
+        assert row[name] == str(getattr(source, name))
     assert row["datetime_local"] and row["epoch"] == "1"
     assert datetime.strptime(row["datetime_local"], "%Y-%m-%d_%H-%M")
     assert row["best_calibration"] == "True" and row["best_development"] == "False"
@@ -342,15 +591,84 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert float(row["bh_annualized_gain_3y"]) == pytest.approx(0.02)
     assert float(row["model_average_drawdown_1y"]) == pytest.approx(0.0)
     assert row["model_sharpe_20y"] == row["bh_annualized_gain_5y"] == ""
-    beat_bh_count = sum(
-        row[f"model_{metric}_{years}y"] != ""
-        and row[f"bh_{metric}_{years}y"] != ""
-        and float(row[f"model_{metric}_{years}y"])
-        > float(row[f"bh_{metric}_{years}y"])
-        for years in full_history.REPORT_YEARS
-        for metric in ("sharpe", "annualized_gain", "average_drawdown")
+    assert float(row["beat_BH_pct"]) == 57.1
+
+
+def test_epoch_csv_migrates_legacy_rows_and_links_combined_plot(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    data = {
+        "selected_epoch": 1, "traded_values": [100.0, 110.0], "bh_values": [100.0, 105.0],
+        "traded": {"final_value": 110.0}, "bh": {"final_value": 105.0},
+        "beat_bh_percent": 50.0, "beat_BH_pct": 0.0,
+    }
+    (run_dir / "epoch.json").write_text(json.dumps(data))
+    report = {"data": "epoch.json", "plot": "epoch.png"}
+    config = load_config()
+    path = tmp_path / "full-history-epochs.csv"
+    full_history.write_full_history_csv(run_dir, "old", 0, [report], 1, 1, config=config)
+    with path.open(newline="") as stream:
+        old_row = next(csv.DictReader(stream))
+    legacy_fields = [
+        "datetime_local", "run_id", "json_file", "seed", "epoch", "best_calibration",
+        "best_development", "final_value", "bh_final_value", "beat_bh_percent", "beat_BH_pct",
+        *(
+            f"{portfolio}_{metric}_{years}y"
+            for years in full_history.REPORT_YEARS for portfolio in ("model", "bh")
+            for metric in ("sharpe", "annualized_gain", "average_drawdown")
+        ),
+    ]
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=legacy_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerow(old_row)
+    full_history.write_full_history_csv(run_dir, "new", 0, [report], 1, 1, config=config)
+    with path.open(newline="") as stream:
+        old, new = list(csv.DictReader(stream))
+    assert old["run_id"] == "old" and old["lookback_sessions"] == ""
+    assert old["final_value"] == "110.0"
+    assert new["backtest_plot_path"] == ""
+    combined = run_dir / "combined.png"
+    full_history.write_full_history_csv(
+        run_dir, "new", 0, [report], 1, 1, config=config, combined_plot=combined,
     )
-    assert float(row["beat_BH_pct"]) == pytest.approx(100.0 * beat_bh_count / 21)
+    with path.open(newline="") as stream:
+        old, new = list(csv.DictReader(stream))
+    assert new["backtest_plot_path"] == str(combined.resolve())
+
+
+def test_epoch_csv_migrates_rows_without_validation_years(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    data = {
+        "selected_epoch": 1, "traded_values": [100.0, 110.0], "bh_values": [100.0, 105.0],
+        "traded": {"final_value": 110.0}, "bh": {"final_value": 105.0},
+        "beat_bh_percent": 50.0, "beat_BH_pct": 0.0,
+    }
+    (run_dir / "epoch.json").write_text(json.dumps(data))
+    report = {"data": "epoch.json", "plot": "epoch.png"}
+    config = load_config()
+    path = tmp_path / "full-history-epochs.csv"
+    full_history.write_full_history_csv(run_dir, "old", 0, [report], 1, 1, config=config)
+    with path.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        old_row = next(reader)
+        previous_fields = [
+            field for field in reader.fieldnames
+            if field not in ("val_start_year", "val_end_year")
+        ]
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=previous_fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerow(old_row)
+    full_history.write_full_history_csv(run_dir, "new", 0, [report], 1, 1, config=config)
+    with path.open(newline="") as stream:
+        old, new = list(csv.DictReader(stream))
+    assert old["run_id"] == "old"
+    assert old["train_start_year"] == old_row["train_start_year"]
+    assert old["val_start_year"] == old["val_end_year"] == ""
+    assert new["val_start_year"] == str(config.training.val_start_year)
+    assert new["val_end_year"] == str(config.training.val_end_year)
 
 
 def test_full_history_report_backtests_plots_and_scores(tmp_path, history_panel, monkeypatch):
@@ -502,7 +820,10 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
         ))
         return original_savefig(figure, *args, **kwargs)
 
+    traded_targets = []
+
     def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        traded_targets.append(tuple(eligible))
         return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
 
     monkeypatch.setattr(Figure, "text", capture_text)
@@ -525,15 +846,19 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
     assert list(tmp_path.glob("*.png")) == [tmp_path / cal["plot"]]
     assert (tmp_path / cal["plot"]).read_bytes().startswith(b"\x89PNG")
     summary = next(item for item in texts if item[2].startswith("full-history exploratory:"))
-    assert summary[1] == pytest.approx(0.19)
-    assert summary[2].splitlines() == [
-        "full-history exploratory:",
-        full_history.format_full_history_summary("best devel score", 0, 39 if same_epoch else 69, dev),
+    summary_lines = summary[2].splitlines()
+    assert summary_lines[:2] == [
+        "full-history exploratory: " + full_history.format_full_history_summary(
+            "best devel score", 0, 39 if same_epoch else 69, dev,
+        ),
         full_history.format_full_history_summary("best cali score", 0, 39, cal),
     ]
+    assert summary_lines[2] == full_history.format_full_history_summary(
+        "best beat_BH2", 0, 39, cal,
+    )
     (
         table_bounds,
-        (summary_bounds, metadata_bounds, params_bounds),
+        (summary_bounds,),
         main_position,
         histogram_position,
         histogram_labels,
@@ -541,13 +866,11 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
         histogram_lines,
     ) = bounds[0]
     assert table_bounds.y0 > summary_bounds.y1
-    assert summary_bounds.y0 > metadata_bounds.y1
-    assert metadata_bounds.y0 > params_bounds.y1
-    assert params_bounds.y0 > 0
+    assert summary_bounds.y0 > 0
     assert all((tmp_path / report["data"]).exists() for report in (cal, dev))
-    assert main_position.height == pytest.approx(0.51)
+    assert main_position.height == pytest.approx(0.49)
     assert histogram_position.height == pytest.approx(0.11)
-    assert histogram_labels == [f"{value:g}" for value in full_history.PROBABILITY_BIN_EDGES]
+    assert len(histogram_labels) <= 13
     assert histogram_grid_visible
     assert histogram_lines == [
         (
@@ -557,16 +880,13 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
             f"{config.strategy.minimum_selection_probability:g}",
         )
     ]
-    created = next(item[2] for item in texts if item[2].startswith("Created (local):"))
+    created = summary_lines[3].split(" | JSON: ", 1)[0]
     assert "(UTC)" not in created
     assert datetime.strptime(
         created.removeprefix("Created (local): "),
         "%Y-%m-%d_%H-%M",
     )
-    metadata_path = next(
-        item[2] for item in texts
-        if str(tmp_path.resolve()) in item[2]
-    )
+    metadata_path = summary[2]
     assert str((tmp_path / cal["data"]).resolve()) in metadata_path.replace("\n", "")
     assert not any("Parameters (JSON)" in item[2] for item in texts)
 
@@ -580,6 +900,20 @@ def test_monthly_risk_comparison_uses_zero_for_no_downside():
     assert with_loss["sortino"] == pytest.approx(0.5 * np.sqrt(252))
     assert with_loss["average_drawdown"] == pytest.approx(-0.05 / 3)
     assert full_history._risk_metrics(np.array([100.0, 100.0, 100.0]))["sharpe"] is None
+
+
+def test_bh_candidates_require_valid_raw_quotes():
+    eligible = tuple(f"X{index}" for index in range(20))
+    raw = {symbol: 100.0 for symbol in eligible}
+    raw["X19"] = float("nan")
+    assert full_history._executable_bh_symbols(eligible, raw) == tuple(f"X{index}" for index in range(19))
+
+    raw["X18"] = 0.0
+    raw["X17"] = float("inf")
+    assert full_history._executable_bh_symbols(eligible[:14], raw) == ()
+    assert full_history._executable_bh_symbols(eligible, raw) == tuple(
+        f"X{index}" for index in range(17)
+    )
 
 
 def test_fractional_bh_is_equal_weighted_and_pays_costs():
@@ -939,13 +1273,32 @@ def test_repaired_fill_never_authorizes_new_traded_or_bh_purchase(
     repaired, _ = full_history._report_price_matrix(panel, True)
     assert np.isfinite(repaired[255, column])
 
+    traded_targets = []
+
     def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
+        traded_targets.append(tuple(eligible))
         return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
 
     monkeypatch.setattr(full_history, "_predict_selection", select)
-    with pytest.raises(MarketDataError, match="execution price"):
-        full_history.report_full_history(panel, _report_config(), None, tmp_path, "fixture", 0, 1)
-    assert not list(tmp_path.glob("full-history*"))
+    if column == 16:
+        bh_targets = []
+        original_rebalance_bh = full_history._rebalance_fractional_bh
+
+        def capture_bh(cash, shares, symbols, prices, cost_rate):
+            bh_targets.append(tuple(symbols))
+            return original_rebalance_bh(cash, shares, symbols, prices, cost_rate)
+
+        monkeypatch.setattr(full_history, "_rebalance_fractional_bh", capture_bh)
+    report = full_history.report_full_history(
+        panel, _report_config(), None, tmp_path, "fixture", 0, 1
+    )
+    assert report["status"] == "completed"
+    symbol = f"S{column:02d}"
+    assert traded_targets
+    assert all(symbol not in target for target in traded_targets)
+    if column == 16:
+        assert bh_targets
+        assert all(symbol not in target for target in bh_targets)
 
 
 def test_raw_observed_fill_remains_executable_when_despiking_flags_it(
@@ -1008,7 +1361,10 @@ def test_clean_report_is_identical_with_preprocessing_enabled_or_disabled(
     for seed, enabled in enumerate((False, True)):
         result = full_history.report_full_history(panel, _report_config(enabled), None, tmp_path, "fixture", seed, 1)
         reports.append(json.loads((tmp_path / result["data"]).read_text()))
-    for key in ("dates", "traded_values", "bh_values", "traded", "bh", "beat_bh_percent", "months"):
+    for key in (
+        "dates", "traded_values", "bh_values", "traded", "bh",
+        "beat_bh_percent", "beat_BH_pct", "months",
+    ):
         assert reports[0][key] == reports[1][key]
     assert not reports[0]["price_fallbacks"] and not reports[1]["price_fallbacks"]
     assert all(not any(counts.values()) for counts in reports[1]["price_preprocessing"]["repair_counts"].values())

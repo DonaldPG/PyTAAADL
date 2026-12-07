@@ -319,7 +319,9 @@ def test_backtest_uses_repeat_excluded_reward_prices(tmp_path, monkeypatch) -> N
     assert "stock_sleeve" not in evaluation.account_metrics(results, 100.0)
 
 
-def test_training_progress_formats_aligned_display_values() -> None:
+@pytest.mark.parametrize("risk_metric", ["sortino", "sharpe"])
+@pytest.mark.parametrize("epochs", [100, 100000])
+def test_training_progress_formats_aligned_display_values(risk_metric, epochs) -> None:
     policy = {
         "terminal_account_value": 116318.15,
         "sharpe_ratio": 1.167544289937077,
@@ -336,27 +338,45 @@ def test_training_progress_formats_aligned_display_values() -> None:
     row = experiments._training_table_row(
         seed=0,
         epoch=1,
-        epochs=100,
-        validation_year=2012,
+        epochs=epochs,
         policy_metrics=policy,
         benchmark_metrics=basket,
         beat_basket=True,
         new_high_risk=True,
         new_best_value_risk=True,
-        risk_metric="sortino",
+        risk_metric=risk_metric,
         calibration_value=12345.6789,
         new_best_calibration=True,
     )
 
     assert "116,318" in row
-    assert "1.268" in row
+    assert ("1.268" if risk_metric == "sortino" else "1.168") in row
     assert "117,045" in row
-    assert "1.300" in row
+    assert ("1.300" if risk_metric == "sortino" else "1.200") in row
     assert "12,345" in row
-    header = experiments._training_table_header(epochs=100, risk_metric="sortino")
+    header = experiments._training_table_header(epochs=epochs, risk_metric=risk_metric)
     assert "stock_sortino" not in header
     assert "invested/cash" not in header
-    assert row.split()[-5:] == ["0/0", "x", "x", "x", "x"]
+    assert "unavailable" not in header
+    assert "validation" not in header
+    assert "window" not in header
+    assert row.split()[2] == "116,318"
+    assert "0/0" not in row
+    lines = header.splitlines()
+    assert len(lines) == 5
+    assert all(len(line) == len(row) for line in lines)
+    assert len(row) <= 140
+    assert lines[-1].split() == [
+        "-" * width for _, width in experiments._training_table_columns(epochs, risk_metric)
+    ]
+    offset = 0
+    for label, width in experiments._training_table_columns(epochs, risk_metric):
+        assert "\n".join(
+            line[offset:offset + width].strip()
+            for line in lines[:-1] if line[offset:offset + width].strip()
+        ) == label
+        offset += width + 2
+    assert row.split()[-4:] == ["x", "x", "x", "x"]
     assert experiments._formatted_progress_metrics(policy, basket) == {
         "policy_value": "116,318",
         "policy_sortino": "1.268",
@@ -650,8 +670,9 @@ def test_inference_ranks_clipped_scores_after_scoping_eligible_symbols(
     assert empty_selection.all_cash
 
 
+@pytest.mark.parametrize("unavailable_fills", [(0, 0), (2, 0), (0, 3)])
 def test_training_emits_epoch_inference_comparison(
-    tmp_path, synthetic_panel, monkeypatch, capsys
+    tmp_path, synthetic_panel, monkeypatch, capsys, unavailable_fills
 ) -> None:
     config = _config(tmp_path)
     config = replace(
@@ -693,6 +714,7 @@ def test_training_emits_epoch_inference_comparison(
     )
     benchmark = {"terminal_account_value": 105.0, "sharpe_ratio": 0.5, "execution_data_unavailable": 0}
     policy = {"terminal_account_value": 110.0, "sharpe_ratio": 1.0, "execution_data_unavailable": 0}
+    policy["execution_data_unavailable"], benchmark["execution_data_unavailable"] = unavailable_fills
     benchmark["sortino_ratio"] = 0.6
     policy["sortino_ratio"] = 1.1
     monkeypatch.setattr(
@@ -721,6 +743,7 @@ def test_training_emits_epoch_inference_comparison(
     assert progress["epoch"] == 1
     assert progress["seed"] == 0
     assert progress["role"] == "development_validation"
+    assert progress["validation_year"] == 2020
     assert progress["risk_free_rate"] == 0.0
     assert progress["policy"] == policy
     assert progress["equal_weight_benchmark"] == benchmark
@@ -729,7 +752,7 @@ def test_training_emits_epoch_inference_comparison(
         "policy_sortino": "1.100",
         "basket_value": "105",
         "basket_sortino": "0.600",
-        "unavailable_fills": "0/0",
+        "unavailable_fills": f"{unavailable_fills[0]}/{unavailable_fills[1]}",
     }
     assert calibration["selected"] is True
     assert calibration["decision_count"] == 1
@@ -739,6 +762,15 @@ def test_training_emits_epoch_inference_comparison(
     assert "selection_coverage" in calibration
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 1
     captured = capsys.readouterr()
+    assert "validation window 2020" in captured.err
+    assert "unavailable" not in captured.out
+    warning = "warning: seed=0 epoch=1 unavailable fills"
+    if any(unavailable_fills):
+        assert (
+            f"{warning} (policy/basket)={unavailable_fills[0]}/{unavailable_fills[1]}"
+        ) in captured.err
+    else:
+        assert warning not in captured.err
     assert f"artifact_dir: {(Path(output['artifact_dir'])).resolve()}" in captured.out
     assert "training:" in captured.out
     assert "seed" in captured.out
@@ -749,7 +781,7 @@ def test_training_emits_epoch_inference_comparison(
     assert progress["new_best_value_risk"] is True
     assert progress["calibration_score"] == 100.0
     assert progress["new_best_calibration"] is True
-    assert "calibration_score" in captured.out
+    assert "calibration" in captured.out and "score" in captured.out
 
 
 @pytest.mark.parametrize(
@@ -877,6 +909,7 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             "traded": {"final_value": 1827885651.34 + epoch, "sharpe": 1.238},
             "bh": {"final_value": 3240255.93, "sharpe": 0.858},
             "beat_bh_percent": 50.0,
+            "beat_BH_pct": 75.0 if epoch in (4, 5) else 50.0,
         }
 
     monkeypatch.setattr(full_history, "report_full_history", report)
@@ -898,7 +931,7 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     csv_reports = []
     monkeypatch.setattr(
         full_history, "write_full_history_csv",
-        lambda _dir, _run, seed, reports, cal, dev:
+        lambda _dir, _run, seed, reports, cal, dev, **kwargs:
         csv_reports.append((seed, [item["data"] for item in reports], cal, dev)),
     )
     calibration_scores = iter(
@@ -990,7 +1023,16 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         assert output["metrics"]["final_loss"] is None
         events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
         assert any(item["event"] == "seed_skipped" and item["seed"] == 0 for item in events)
-        assert "no checkpoint with a finite calibration score" in capsys.readouterr().err
+        captured = capsys.readouterr()
+        assert "no checkpoint with a finite calibration score" in captured.err
+        header = experiments._training_table_header(
+            epochs=config.training.epochs, risk_metric=risk_metric
+        )
+        sections = captured.out.split("training:\n" + header + "\n")
+        expected_seeds = [0, 1, 1] if mode == "mixed_resume" else list(config.training.seeds)
+        assert len(sections) == len(expected_seeds) + 1
+        for section, seed in zip(sections[1:], expected_seeds, strict=True):
+            assert section.splitlines()[0].split()[0] == str(seed)
         loaded_manifest = load_manifest(run_dir)
         with pytest.raises(experiments.ArtifactError, match="no checkpoint with a finite calibration score"):
             experiments.load_trainer_checkpoint(run_dir, loaded_manifest, seed=0)
@@ -1051,6 +1093,7 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         assert not combined
         assert csv_reports == [(0, ["1.json"], 3, 6), (0, ["2.json"], 3, 6), (0, ["3.json"], 3, 6)]
         assert "epoch 4: missing prices" in output["metrics"]["seed_metrics"]["0"]["full_history"]["reason"]
+        assert "best beat_BH2:" not in capsys.readouterr().out
         return
     if mode == "undefined_development":
         assert [item["epoch"] for item in manifest["checkpoints"]] == list(range(1, 7))
@@ -1082,6 +1125,8 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     ]
     assert output["metrics"]["seed_metrics"]["0"]["selected_epoch"] == 3
     assert output["metrics"]["seed_metrics"]["0"]["best_development_epoch"] == 6
+    assert output["metrics"]["seed_metrics"]["0"]["best_beat_BH2_epoch"] == 5
+    assert output["metrics"]["seed_metrics"]["0"]["best_beat_BH2"] == 75.0
     assert reported == expected_epochs
     assert len(prepared) == 1
     assert all(value is shared[0] for value in shared)
@@ -1094,9 +1139,12 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         assert output["metrics"]["seed_metrics"]["0"]["full_history"]["plot"] == (
             "full-history-seed-0-all-epochs.png"
         )
-    assert csv_reports == [
+    expected_csv_reports = [
         (0, [f"{epoch}.json"], 3, 6) for epoch in expected_epochs
     ]
+    if mode != "epoch_plots" and mode != "both_plots":
+        expected_csv_reports.append((0, [f"{epoch}.json" for epoch in expected_epochs], 3, 6))
+    assert csv_reports == expected_csv_reports
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
         f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
     ]
@@ -1113,15 +1161,21 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     assert "full-history: seed=0 " + "[" in stdout
     rows = [line for line in stdout.splitlines() if line.strip().startswith("0  ")]
     assert len(rows) == 6
-    assert rows[2].split()[7] == "100"
-    assert (
-        "full-history exploratory: best devel score: seed=0 epoch=6 "
-        "traded=1,827,885,657 sharpe=1.238 BH=3,240,255 sharpe=0.858 beat_BH=50.0%"
-    ) in stdout
-    assert (
-        "full-history exploratory: best cali score: seed=0 epoch=3 "
-        "traded=1,827,885,654 sharpe=1.238 BH=3,240,255 sharpe=0.858 beat_BH=50.0%"
-    ) in stdout
+    assert rows[2].split()[6] == "100"
+    assert [
+        line for line in stdout.splitlines()
+        if line.startswith(("best devel score:", "best cali score:", "best beat_BH2:"))
+    ] == [
+        "best devel score: seed=0 epoch=6 "
+        "traded=1,827,885,657 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
+        "beat_BH=50.0% beat_BH2=50.00%",
+        "best cali score: seed=0 epoch=3 "
+        "traded=1,827,885,654 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
+        "beat_BH=50.0% beat_BH2=50.00%",
+        "best beat_BH2: seed=0 epoch=5 "
+        "traded=1,827,885,656 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
+        "beat_BH=50.0% beat_BH2=75.00%",
+    ]
 
 
 @pytest.mark.parametrize("skipped_seed", [0, 1])

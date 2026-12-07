@@ -731,17 +731,31 @@ def _format_account_value(value: Any) -> str:
     return f"{int(float(value)):,}"
 
 
-def _training_table_header(*, epochs: int, risk_metric: str) -> str:
-    width = max(len(str(epochs)), 5)
+def _training_table_columns(epochs: int, risk_metric: str) -> tuple[tuple[str, int], ...]:
     return (
-        f"{'seed':>4}  {'epoch':>{width}}  {'validation_window':>16}  "
-        f"{'policy_value':>13}  {f'policy_{risk_metric}':>13}  "
-        f"{'basket_value':>13}  {f'basket_{risk_metric}':>13}  "
-        f"{'calibration_score':>17}  "
-        f"{'unavailable_fills':>17}  {'beat_basket':>11}  "
-        f"{f'new_high_{risk_metric}':>16}  {'new_best_value_risk':>19}  "
-        f"{'new_best_calibration':>20}"
+        ("seed", 4), ("epoch", max(len(str(epochs)), 5)),
+        ("policy\nvalue", 11),
+        (f"policy\n{risk_metric}", 7), ("basket\nvalue", 11),
+        (f"basket\n{risk_metric}", 7), ("calibration\nscore", 11),
+        ("beat\nbasket", 6),
+        (f"new\nhigh\n{risk_metric}", 7), ("new\nbest\nvalue\nrisk", 5),
+        ("new\nbest\ncalibration", 11),
     )
+
+
+def _training_table_header(*, epochs: int, risk_metric: str) -> str:
+    columns = _training_table_columns(epochs, risk_metric)
+    height = max(len(label.splitlines()) for label, _ in columns)
+    labels = [
+        [""] * (height - len(label.splitlines())) + label.splitlines()
+        for label, _ in columns
+    ]
+    lines = [
+        "  ".join(f"{parts[row]:>{width}}" for parts, (_, width) in zip(labels, columns))
+        for row in range(height)
+    ]
+    lines.append("  ".join("-" * width for _, width in columns))
+    return "\n".join(lines)
 
 
 def _training_table_row(
@@ -749,7 +763,6 @@ def _training_table_row(
     seed: int,
     epoch: int,
     epochs: int,
-    validation_year: int,
     policy_metrics: dict[str, Any],
     benchmark_metrics: dict[str, Any],
     beat_basket: bool,
@@ -758,25 +771,22 @@ def _training_table_row(
     risk_metric: str,
     calibration_value: float | None = None,
     new_best_calibration: bool = False,
-    validation_window: str | None = None,
 ) -> str:
-    width = max(len(str(epochs)), 5)
-    unavailable = (
-        f"{policy_metrics['execution_data_unavailable']}/"
-        f"{benchmark_metrics['execution_data_unavailable']}"
+    values = (
+        str(seed), str(epoch),
+        _format_account_value(policy_metrics["terminal_account_value"]),
+        _format_optional_float(policy_metrics[f"{risk_metric}_ratio"]),
+        _format_account_value(benchmark_metrics["terminal_account_value"]),
+        _format_optional_float(benchmark_metrics[f"{risk_metric}_ratio"]),
+        _format_account_value(calibration_value) if calibration_value is not None else "-",
+        "x" if beat_basket else "", "x" if new_high_risk else "",
+        "x" if new_best_value_risk else "", "x" if new_best_calibration else "",
     )
-    return (
-        f"{seed:>4}  {epoch:>{width}}  "
-        f"{(validation_window or str(validation_year)):>16}  "
-        f"{_format_account_value(policy_metrics['terminal_account_value']):>13}  "
-        f"{_format_optional_float(policy_metrics[f'{risk_metric}_ratio']):>13}  "
-        f"{_format_account_value(benchmark_metrics['terminal_account_value']):>13}  "
-        f"{_format_optional_float(benchmark_metrics[f'{risk_metric}_ratio']):>13}  "
-        f"{_format_account_value(calibration_value) if calibration_value is not None else '-':>17}  "
-        f"{unavailable:>17}  {'x' if beat_basket else '':>11}  "
-        f"{'x' if new_high_risk else '':>16}  "
-        f"{'x' if new_best_value_risk else '':>19}  "
-        f"{'x' if new_best_calibration else '':>20}"
+    return "  ".join(
+        f"{value:>{width}}"
+        for value, (_, width) in zip(
+            values, _training_table_columns(epochs, risk_metric), strict=True
+        )
     )
 
 
@@ -959,7 +969,7 @@ def train_run(
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
             from .environment import AccountingError
             from .full_history import (
-                combine_full_history_reports, format_full_history_summary,
+                _best_beat_bh_key, combine_full_history_reports, format_full_history_summary,
                 prepare_full_history_inputs, report_full_history, split_overlay_masks,
                 write_full_history_csv,
             )
@@ -1039,7 +1049,6 @@ def train_run(
             primary_loss = None
             all_seeds = tuple(dict.fromkeys(config.training.seeds))
             seed_training_summary: dict[int, dict[str, Any]] = {}
-            table_started = False
             for seed in all_seeds:
                 withheld = choose_withheld_symbols(
                     panel,
@@ -1224,7 +1233,7 @@ def train_run(
                         start_epoch = int(payload["epoch"])
                 last_loss = None
                 for epoch in range(start_epoch + 1, config.training.epochs + 1):
-                    if not table_started:
+                    if epoch == start_epoch + 1:
                         print("training:", flush=True)
                         print(
                             _training_table_header(
@@ -1233,7 +1242,6 @@ def train_run(
                             ),
                             flush=True,
                         )
-                        table_started = True
                     last_loss = trainer.train_episodes(
                         _episode_groups(strict_train)
                     )
@@ -1396,8 +1404,6 @@ def train_run(
                         seed=seed,
                         epoch=epoch,
                         epochs=config.training.epochs,
-                        validation_year=validation_year,
-                        validation_window=split.validation_label,
                         policy_metrics=policy_metrics,
                         benchmark_metrics=benchmark_metrics,
                         beat_basket=beat_basket,
@@ -1408,6 +1414,15 @@ def train_run(
                         new_best_calibration=selected,
                     )
                     print(row, flush=True)
+                    if (
+                        policy_metrics["execution_data_unavailable"]
+                        or benchmark_metrics["execution_data_unavailable"]
+                    ):
+                        print(
+                            f"warning: seed={seed} epoch={epoch} unavailable fills "
+                            f"(policy/basket)={progress['display']['unavailable_fills']}",
+                            file=sys.stderr, flush=True,
+                        )
                     if next_threshold != current_threshold:
                         threshold_event = {
                             "event": "threshold_changed",
@@ -1488,13 +1503,14 @@ def train_run(
                         primary_loss = seed_metrics[str(seed)]
                     continue
                 shared_inputs = None
+                reports: dict[int, dict[str, Any]] = {}
+                best_beat_bh_epoch: int | None = None
                 try:
                     if best_development_record is None:
                         raise MarketDataError(
                             f"seed {seed} has no checkpoint with a finite development score"
                         )
                     shared_inputs = prepare_full_history_inputs(panel, config)
-                    reports = {}
                     calibration_epoch = int(best_record["epoch"])
                     development_epoch = int(best_development_record["epoch"])
                     split_overlay = (
@@ -1538,7 +1554,7 @@ def train_run(
                         reports[epoch] = report
                         write_full_history_csv(
                             run_dir, manifest.run_id, seed, [report],
-                            calibration_epoch, development_epoch,
+                            calibration_epoch, development_epoch, config=config,
                         )
                         print(
                             _full_history_progress(
@@ -1552,6 +1568,10 @@ def train_run(
                         )
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
+                    best_beat_bh_epoch = max(
+                        reports, key=lambda epoch: _best_beat_bh_key(epoch, reports[epoch])
+                    )
+                    best_beat_bh_value = reports[best_beat_bh_epoch]["beat_BH_pct"]
                     combined_plot = (
                         run_dir / f"full-history-seed-{seed}-all-epochs.png"
                         if config.artifacts.seed_backtest_plot else None
@@ -1582,6 +1602,11 @@ def train_run(
                         if config.artifacts.epoch_backtest_plots:
                             history["combined_plot"] = combined_plot.name
                         else:
+                            write_full_history_csv(
+                                run_dir, manifest.run_id, seed, list(reports.values()),
+                                calibration_epoch, development_epoch, config=config,
+                                combined_plot=combined_plot,
+                            )
                             history["plot"] = combined_plot.name
                     print(
                         _full_history_progress(
@@ -1589,6 +1614,8 @@ def train_run(
                         ),
                         flush=True,
                     )
+                    seed_metrics[str(seed)]["best_beat_BH2_epoch"] = best_beat_bh_epoch
+                    seed_metrics[str(seed)]["best_beat_BH2"] = best_beat_bh_value
                 except (AccountingError, MarketDataError, OSError) as exc:
                     history = {"status": "unavailable", "reason": str(exc)}
                 finally:
@@ -1598,13 +1625,20 @@ def train_run(
                 if history["status"] == "completed":
                     assert development_history is not None
                     assert best_development_record is not None
+                    assert best_beat_bh_epoch is not None
                     for label, record, report in (
                         ("best devel score", best_development_record, development_history),
                         ("best cali score", best_record, history),
+                        (
+                            "best beat_BH2",
+                            {"epoch": best_beat_bh_epoch},
+                            reports[best_beat_bh_epoch],
+                        ),
                     ):
                         print(
-                            "full-history exploratory: "
-                            + format_full_history_summary(label, seed, int(record["epoch"]), report),
+                            format_full_history_summary(
+                                label, seed, int(record["epoch"]), report
+                            ),
                             flush=True,
                         )
                 else:
