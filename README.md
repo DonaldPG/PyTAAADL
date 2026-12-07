@@ -935,6 +935,7 @@ Do not combine the RL environment with the legacy dependency assumptions without
 
 - [RL implementation plan](docs/plans/rl-stock-selection-plan.md)
 - [Agent review and implementation-readiness log](docs/plans/rl-plan-agent-review.md)
+- [Current RL architecture and implementation terminology](docs/rl-architecture.md)
 - [Chronological training-window implementation](docs/plans/2026-12-02__chronological-training-windows.md)
 - [Cross-sectional relative-reward implementation](docs/plans/2026-12-02__cross-sectional-relative-reward.md)
 - [Full-history preprocessing plan](docs/plans/2026-12-01__temporary-plot-price-preprocessing.md)

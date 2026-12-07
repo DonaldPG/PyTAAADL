@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="760" viewBox="0 0 1500 760" role="img" aria-labelledby="title description">
+  <title id="title">RL training and validation data by stock and seed</title>
+  <desc id="description">Two 10-stock by 2005 through 2027 matrices for seeds 23 and 42. Eight selected stock rows show training warmup, training, validation warmup, and validation ranges. Two withheld rows remain unshaded.</desc>
+  <defs>
+    <pattern id="grid" width="55" height="22" patternUnits="userSpaceOnUse">
+      <rect width="55" height="22" fill="#fff"/>
+      <path d="M55 0H0V22" fill="none" stroke="#C7CDD3" stroke-width="1"/>
+    </pattern>
+    <pattern id="training-horizon" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#B38A00"/>
+      <path d="M0 4L4 0" stroke="#755A00" stroke-width="1"/>
+    </pattern>
+    <pattern id="validation-horizon" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="4" fill="#36789B"/>
+      <path d="M0 4L4 0" stroke="#1F5876" stroke-width="1"/>
+    </pattern>
+    <pattern id="locked-holdout" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#D5D5D5"/>
+      <path d="M0 6L6 0" stroke="#8A8A8A" stroke-width="1"/>
+    </pattern>
+    <g id="selected-windows">
+      <rect x="55" y="0" width="55" height="22" fill="#E7BE35"/>
+      <rect x="110" y="0" width="385" height="22" fill="#FBE58B"/>
+      <rect x="495" y="0" width="12" height="22" fill="url(#training-horizon)"/>
+      <rect x="770" y="0" width="55" height="22" fill="#63B3D7"/>
+      <rect x="825" y="0" width="220" height="22" fill="#B9E2F5"/>
+      <rect x="1045" y="0" width="12" height="22" fill="url(#validation-horizon)"/>
+    </g>
+    <style>
+      .title { font: 700 24px sans-serif; fill: #17212B; }
+      .subtitle { font: 14px sans-serif; fill: #475569; }
+      .panel-title { font: 700 18px sans-serif; fill: #17212B; }
+      .year { font: 11px sans-serif; fill: #334155; text-anchor: middle; transform: translateX(27.5px); }
+      .row { font: 13px sans-serif; fill: #17212B; dominant-baseline: middle; }
+      .meta { font: 12px sans-serif; fill: #334155; }
+      .legend { font: 12px sans-serif; fill: #17212B; dominant-baseline: middle; }
+      .axis-label { font: 700 12px sans-serif; fill: #334155; }
+    </style>
+  </defs>
+
+  <rect width="1500" height="760" fill="#FFFFFF"/>
+  <text x="30" y="38" class="title">Daily stock history used by two deterministic training seeds</text>
+  <text x="30" y="61" class="subtitle">Illustrative 10-stock universe; each column represents one calendar year of daily adjusted-close history.</text>
+
+  <g transform="translate(30 82)">
+    <text x="0" y="0" class="panel-title">Seed 23: 8 selected for training, 2 withheld</text>
+    <g transform="translate(120 39)">
+      <rect width="1265" height="220" fill="url(#grid)" stroke="#87919B"/>
+      <text x="0" y="-10" class="year" text-anchor="middle">2005</text>
+      <text x="55" y="-10" class="year">2006</text>
+      <text x="110" y="-10" class="year">2007</text>
+      <text x="165" y="-10" class="year">2008</text>
+      <text x="220" y="-10" class="year">2009</text>
+      <text x="275" y="-10" class="year">2010</text>
+      <text x="330" y="-10" class="year">2011</text>
+      <text x="385" y="-10" class="year">2012</text>
+      <text x="440" y="-10" class="year">2013</text>
+      <text x="495" y="-10" class="year">2014</text>
+      <text x="550" y="-10" class="year">2015</text>
+      <text x="605" y="-10" class="year">2016</text>
+      <text x="660" y="-10" class="year">2017</text>
+      <text x="715" y="-10" class="year">2018</text>
+      <text x="770" y="-10" class="year">2019</text>
+      <text x="825" y="-10" class="year">2020</text>
+      <text x="880" y="-10" class="year">2021</text>
+      <text x="935" y="-10" class="year">2022</text>
+      <text x="990" y="-10" class="year">2023</text>
+      <text x="1045" y="-10" class="year">2024</text>
+      <text x="1100" y="-10" class="year">2025</text>
+      <text x="1155" y="-10" class="year">2026</text>
+      <text x="1210" y="-10" class="year">2027</text>
+
+      <use href="#selected-windows" transform="translate(0 0)"/>
+      <use href="#selected-windows" transform="translate(0 22)"/>
+      <rect x="0" y="44" width="1265" height="22" fill="url(#grid)"/>
+      <use href="#selected-windows" transform="translate(0 66)"/>
+      <use href="#selected-windows" transform="translate(0 88)"/>
+      <use href="#selected-windows" transform="translate(0 110)"/>
+      <use href="#selected-windows" transform="translate(0 132)"/>
+      <rect x="0" y="154" width="1265" height="22" fill="url(#grid)"/>
+      <use href="#selected-windows" transform="translate(0 176)"/>
+      <use href="#selected-windows" transform="translate(0 198)"/>
+      <rect x="1155" y="0" width="110" height="220" fill="url(#locked-holdout)"/>
+      <rect x="0" y="0" width="1265" height="220" fill="none" stroke="#87919B"/>
+    </g>
+    <g class="row">
+      <text x="20" y="50">AAPL</text>
+      <text x="20" y="72">MSFT</text>
+      <text x="20" y="94">JNJ</text>
+      <text x="20" y="116">XOM</text>
+      <text x="20" y="138">NVDA</text>
+      <text x="20" y="160">AMZN</text>
+      <text x="20" y="182">KO</text>
+      <text x="20" y="204">CVX</text>
+      <text x="20" y="226">PG</text>
+      <text x="20" y="248">UNH</text>
+    </g>
+    <text x="20" y="94" class="row" font-weight="700">JNJ — withheld</text>
+    <text x="20" y="204" class="row" font-weight="700">CVX — withheld</text>
+  </g>
+
+  <g transform="translate(30 430)">
+    <text x="0" y="0" class="panel-title">Seed 42: a different 8 selected, a different 2 withheld</text>
+    <g transform="translate(120 39)">
+      <rect width="1265" height="220" fill="url(#grid)" stroke="#87919B"/>
+      <text x="0" y="-10" class="year" text-anchor="middle">2005</text>
+      <text x="55" y="-10" class="year">2006</text>
+      <text x="110" y="-10" class="year">2007</text>
+      <text x="165" y="-10" class="year">2008</text>
+      <text x="220" y="-10" class="year">2009</text>
+      <text x="275" y="-10" class="year">2010</text>
+      <text x="330" y="-10" class="year">2011</text>
+      <text x="385" y="-10" class="year">2012</text>
+      <text x="440" y="-10" class="year">2013</text>
+      <text x="495" y="-10" class="year">2014</text>
+      <text x="550" y="-10" class="year">2015</text>
+      <text x="605" y="-10" class="year">2016</text>
+      <text x="660" y="-10" class="year">2017</text>
+      <text x="715" y="-10" class="year">2018</text>
+      <text x="770" y="-10" class="year">2019</text>
+      <text x="825" y="-10" class="year">2020</text>
+      <text x="880" y="-10" class="year">2021</text>
+      <text x="935" y="-10" class="year">2022</text>
+      <text x="990" y="-10" class="year">2023</text>
+      <text x="1045" y="-10" class="year">2024</text>
+      <text x="1100" y="-10" class="year">2025</text>
+      <text x="1155" y="-10" class="year">2026</text>
+      <text x="1210" y="-10" class="year">2027</text>
+
+      <use href="#selected-windows" transform="translate(0 0)"/>
+      <rect x="0" y="22" width="1265" height="22" fill="url(#grid)"/>
+      <use href="#selected-windows" transform="translate(0 44)"/>
+      <use href="#selected-windows" transform="translate(0 66)"/>
+      <use href="#selected-windows" transform="translate(0 88)"/>
+      <use href="#selected-windows" transform="translate(0 110)"/>
+      <use href="#selected-windows" transform="translate(0 132)"/>
+      <use href="#selected-windows" transform="translate(0 154)"/>
+      <use href="#selected-windows" transform="translate(0 176)"/>
+      <rect x="0" y="198" width="1265" height="22" fill="url(#grid)"/>
+      <rect x="1155" y="0" width="110" height="220" fill="url(#locked-holdout)"/>
+      <rect x="0" y="0" width="1265" height="220" fill="none" stroke="#87919B"/>
+    </g>
+    <g class="row">
+      <text x="20" y="50">AAPL</text>
+      <text x="20" y="72">MSFT</text>
+      <text x="20" y="94">JNJ</text>
+      <text x="20" y="116">XOM</text>
+      <text x="20" y="138">NVDA</text>
+      <text x="20" y="160">AMZN</text>
+      <text x="20" y="182">KO</text>
+      <text x="20" y="204">CVX</text>
+      <text x="20" y="226">PG</text>
+      <text x="20" y="248">UNH</text>
+    </g>
+    <text x="20" y="72" class="row" font-weight="700">MSFT — withheld</text>
+    <text x="20" y="248" class="row" font-weight="700">UNH — withheld</text>
+  </g>
+
+  <g transform="translate(30 716)">
+    <rect x="0" y="-9" width="18" height="18" fill="#E7BE35" stroke="#9A7500"/>
+    <text x="25" y="0" class="legend">2006 lookback (252 sessions)</text>
+    <rect x="235" y="-9" width="18" height="18" fill="#FBE58B" stroke="#B99500"/>
+    <text x="260" y="0" class="legend">2007-2013 training</text>
+    <rect x="410" y="-9" width="18" height="18" fill="url(#training-horizon)" stroke="#755A00"/>
+    <text x="435" y="0" class="legend">21-session training horizon tail</text>
+    <rect x="650" y="-9" width="18" height="18" fill="#63B3D7" stroke="#216D91"/>
+    <text x="675" y="0" class="legend">2019 lookback (252 sessions)</text>
+    <rect x="900" y="-9" width="18" height="18" fill="#B9E2F5" stroke="#4286A8"/>
+    <text x="925" y="0" class="legend">2020-2023 validation</text>
+    <rect x="1105" y="-9" width="18" height="18" fill="url(#validation-horizon)" stroke="#1F5876"/>
+    <text x="1130" y="0" class="legend">21-session validation horizon tail</text>
+  </g>
+  <g transform="translate(30 744)">
+    <rect x="0" y="-9" width="18" height="18" fill="#FFFFFF" stroke="#87919B"/>
+    <text x="25" y="0" class="legend">withheld stock or date outside selected windows</text>
+    <rect x="350" y="-9" width="18" height="18" fill="url(#locked-holdout)" stroke="#666"/>
+    <text x="375" y="0" class="legend">2026-2027 locked holdout: final two complete panel years</text>
+    <text x="820" y="0" class="legend">Horizon tails are narrow conceptual markers: 21 sessions, not a full year.</text>
+  </g>
+</svg>

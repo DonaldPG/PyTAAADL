@@ -60,3 +60,29 @@ Before completing a change:
 - Confirm relative paths still work from the repository root.
 - Check that no API keys, credentials, private paths, HDF5 stores, or large generated artifacts were added.
 - Report any skipped validation and the prerequisite it requires.
+
+## RL architecture and invariants
+
+Before changing RL planning, rewards, splits, evaluation, or checkpoint
+behavior, read `docs/rl-architecture.md`. Treat it as a maintained summary of
+the current implementation, terminology, limitations, and implemented-versus-
+planned features. The detailed historical proposals remain under `docs/plans/`.
+
+Always preserve these critical invariants unless the task explicitly migrates
+them:
+
+- Features may use only information known by the monthly decision date.
+  Normalizers are fitted only on the strict training slice and reused unchanged.
+- Do not let features, labels, rewards, fills, or pseudo-price transitions cross
+  omitted, validation, or locked-holdout boundaries.
+- The final two complete panel years are locked holdout data. Holdout evaluation
+  requires an approved, frozen, clean-source run with `holdout_approved = true`.
+- Exploratory full-history reports can include holdout dates but are not an
+  independent holdout test and must not be used to tune a locked candidate.
+- The production simulator uses equal conceptual slot budgets, integer shares,
+  cash remainders, and modeled transaction costs. Do not introduce fractional
+  stock shares into the active path.
+- Repeated-price exclusions, unavailable fills, and whole-share affordability
+  must remain explicit; never silently invent a quote or exposure.
+- Preserve the distinction between raw execution quotes and any retrospective
+  repaired marks used only by exploratory full-history reports.
