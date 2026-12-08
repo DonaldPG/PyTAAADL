@@ -1,0 +1,61 @@
+# Recreates table row 8: 2007-2013, seed 22, epoch 79.
+[data]
+hdf5_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
+symbols_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
+hdf5_key = "SP500_Symbols"
+preprocess_backtest_prices = true
+
+[strategy]
+lookback_sessions = 252
+horizon_sessions = 21
+threshold_percent = 2.0
+minimum_selection_probability = 0.0002
+number_stocks = 11
+weighting = "equal"
+maximum_repeated_sessions_per_month = 5
+repeat_return_atol = 1e-12
+
+[costs]
+initial_account_value = 100000.0
+commission_bps = 10.0
+slippage_bps = 5.0
+impact_bps = 0.0
+fractional_shares = false
+
+[training]
+seed = 22
+seeds = [22]
+device = "mps"
+convolution_mode = "causal"
+validation_year = 0
+train_start_year = 2007
+train_end_year = 2013
+val_start_year = 2019
+val_end_year = 2023
+validation_lookback_policy = "overlap"
+withheld_stock_fraction = 0.2
+epochs = 79
+batch_size = 16
+learning_rate = 0.0003
+probability_loss_weight = 1.0
+relative_score_weight = 0.7
+l2_weight = 0.00001
+discount_factor = 0.99
+baseline_update_rate = 0.01
+gradient_clip_norm = 5.0
+deterministic = true
+split_mode = "walk-forward"
+risk_metric = "sortino"
+risk_adjusted_objective_weight = 1.0
+adaptive_threshold_enabled = true
+adaptive_threshold_increase = 0.01
+adaptive_threshold_decrease = 0.005
+adaptive_threshold_patience = 6
+adaptive_threshold_minimum = 0.0
+adaptive_threshold_maximum = 2.0
+
+[artifacts]
+root = "../pyTAAA_runs/train_best_08"
+holdout_approved = false
+seed_backtest_plot = true
+epoch_backtest_plots = true

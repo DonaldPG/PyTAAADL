@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Best Trained Models</title>
+  <style>
+    body { margin: 2rem auto; max-width: 1800px; padding: 0 1rem; color: #202124; font-family: system-ui, sans-serif; }
+    .table-wrapper { overflow-x: auto; }
+    table { border-collapse: collapse; font-size: 0.82rem; width: 100%; }
+    th, td { border: 1px solid #c8c8c8; padding: 0.45rem 0.55rem; text-align: left; vertical-align: top; white-space: nowrap; }
+    th { background: #f3f4f5; position: sticky; top: 0; }
+    tbody tr:nth-child(even) { background: #fafafa; }
+    .numeric { text-align: right; }
+    code { white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Best Trained Models</h1>
+    <p>This report contains the lowest-ranked epoch in column <code>CN</code> (<code>sum</code>) for each distinct <code>(run_id, seed)</code> pair, in workbook rank order. Later reruns with the same train years, seed, epoch, and final value are excluded. It stops after the row for <code>(8d4db1668adf8ad8, 23)</code> is included.</p>
+    <p>The table contains the requested columns A-T and W. Training/validation year pairs are combined into one column each.</p>
+    <p>These results are experimental and educational. They are not financial advice, and do not guarantee future performance.</p>
+    <div class="table-wrapper">
+      <table>
+        <thead>
+          <tr>
+            <th>Datetime</th>
+            <th>Run ID</th>
+            <th>JSON file</th>
+            <th>Backtest plot</th>
+            <th class="numeric">Lookback sessions</th>
+            <th class="numeric">Horizon sessions</th>
+            <th class="numeric">Threshold %</th>
+            <th class="numeric">Minimum selection probability</th>
+            <th class="numeric">Stocks</th>
+            <th>Train years</th>
+            <th>Validation years</th>
+            <th>Adaptive threshold</th>
+            <th class="numeric">Increase</th>
+            <th class="numeric">Decrease</th>
+            <th class="numeric">Patience</th>
+            <th class="numeric">Minimum</th>
+            <th class="numeric">Seed</th>
+            <th class="numeric">Epoch</th>
+            <th class="numeric">Final value</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>2026-12-06_16-35</td>
+            <td><code>a70cf569ebc1b991</code></td>
+            <td><code>full-history-seed-46-epoch-00003.json</code></td>
+            <td><a href="assets/a70cf569ebc1b991-full-history-seed-46-epoch-00003.png">full-history-seed-46-epoch-00003.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2008</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">46</td>
+            <td class="numeric">3</td>
+            <td class="numeric">2,029,527,263.92</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_19-29</td>
+            <td><code>72d5895b813712e7</code></td>
+            <td><code>full-history-seed-46-epoch-00004.json</code></td>
+            <td><a href="assets/72d5895b813712e7-full-history-seed-46-epoch-00004.png">full-history-seed-46-epoch-00004.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">46</td>
+            <td class="numeric">4</td>
+            <td class="numeric">2,551,759,808.94</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_15-09</td>
+            <td><code>a70cf569ebc1b991</code></td>
+            <td><code>full-history-seed-42-epoch-00014.json</code></td>
+            <td><a href="assets/a70cf569ebc1b991-full-history-seed-42-epoch-00014.png">full-history-seed-42-epoch-00014.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2008</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">42</td>
+            <td class="numeric">14</td>
+            <td class="numeric">2,502,059,671.71</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_10-50</td>
+            <td><code>72d5895b813712e7</code></td>
+            <td><code>full-history-seed-25-epoch-00047.json</code></td>
+            <td><a href="assets/72d5895b813712e7-full-history-seed-25-epoch-00047.png">full-history-seed-25-epoch-00047.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">25</td>
+            <td class="numeric">47</td>
+            <td class="numeric">3,998,039,278.61</td>
+          </tr>
+          <tr>
+            <td>2026-12-07_00-08</td>
+            <td><code>8d4db1668adf8ad8</code></td>
+            <td><code>full-history-seed-46-epoch-00009.json</code></td>
+            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-46-epoch-00009.png">full-history-seed-46-epoch-00009.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">46</td>
+            <td class="numeric">9</td>
+            <td class="numeric">1,782,611,324.55</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_17-49</td>
+            <td><code>72d5895b813712e7</code></td>
+            <td><code>full-history-seed-42-epoch-00012.json</code></td>
+            <td><a href="assets/72d5895b813712e7-full-history-seed-42-epoch-00012.png">full-history-seed-42-epoch-00012.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">42</td>
+            <td class="numeric">12</td>
+            <td class="numeric">1,310,788,031.42</td>
+          </tr>
+          <tr>
+            <td>2026-12-07_20-05</td>
+            <td><code>8d4db1668adf8ad8</code></td>
+            <td><code>full-history-seed-85-epoch-00067.json</code></td>
+            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-85-epoch-00067.png">full-history-seed-85-epoch-00067.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">85</td>
+            <td class="numeric">67</td>
+            <td class="numeric">3,229,911,462.09</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_11-55</td>
+            <td><code>8d4db1668adf8ad8</code></td>
+            <td><code>full-history-seed-22-epoch-00079.json</code></td>
+            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-22-epoch-00079.png">full-history-seed-22-epoch-00079.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">22</td>
+            <td class="numeric">79</td>
+            <td class="numeric">781,487,329.77</td>
+          </tr>
+          <tr>
+            <td>2026-12-07_03-13</td>
+            <td><code>72d5895b813712e7</code></td>
+            <td><code>full-history-seed-64-epoch-00016.json</code></td>
+            <td><a href="assets/72d5895b813712e7-full-history-seed-64-epoch-00016.png">full-history-seed-64-epoch-00016.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">64</td>
+            <td class="numeric">16</td>
+            <td class="numeric">2,070,705,032.77</td>
+          </tr>
+          <tr>
+            <td>2026-12-06_12-18</td>
+            <td><code>8d4db1668adf8ad8</code></td>
+            <td><code>full-history-seed-23-epoch-00036.json</code></td>
+            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-23-epoch-00036.png">full-history-seed-23-epoch-00036.png</a></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td class="numeric">23</td>
+            <td class="numeric">36</td>
+            <td class="numeric">1,027,629,574.30</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>
