@@ -594,6 +594,48 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert float(row["beat_BH_pct"]) == 57.1
 
 
+def test_epoch_csv_prefixes_seed_for_fixed_withholding(tmp_path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "epoch.json").write_text(
+        json.dumps(
+            {
+                "selected_epoch": 1,
+                "traded_values": [100.0, 110.0],
+                "bh_values": [100.0, 105.0],
+                "traded": {"final_value": 110.0},
+                "bh": {"final_value": 105.0},
+                "beat_bh_percent": 50.0,
+                "beat_BH_pct": 0.0,
+            }
+        )
+    )
+    fixed = tmp_path / "fixed-withheld.txt"
+    fixed.write_text("AAPL\n")
+    base = load_config()
+    config = replace(
+        base,
+        training=replace(
+            base.training,
+            fixed_withheld_symbols_path=fixed,
+        ),
+    )
+
+    full_history.write_full_history_csv(
+        run_dir,
+        "fixed-run",
+        23,
+        [{"data": "epoch.json", "plot": "epoch.png"}],
+        1,
+        1,
+        config=config,
+    )
+
+    with (tmp_path / "full-history-epochs.csv").open(newline="") as stream:
+        row = next(csv.DictReader(stream))
+    assert row["seed"] == "w_23"
+
+
 def test_epoch_csv_migrates_legacy_rows_and_links_combined_plot(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()

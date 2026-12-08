@@ -55,6 +55,7 @@ class TrainingRuntimeConfig:
     val_end_year: int = 0
     validation_lookback_policy: str = "overlap"
     withheld_stock_fraction: float = 0.20
+    fixed_withheld_symbols_path: Path | None = None
     epochs: int = 100
     batch_size: int = 16
     learning_rate: float = 0.0003
@@ -137,7 +138,9 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
     expected = {
         item.name: item.type for item in fields(dataclass_type)
     }[name]
-    if name in {"hdf5_path", "symbols_path", "root"}:
+    if name == "fixed_withheld_symbols_path" and value is None:
+        return None
+    if name in {"hdf5_path", "symbols_path", "fixed_withheld_symbols_path", "root"}:
         if not isinstance(value, str):
             raise ConfigError(f"{section}.{name} must be a path string")
         return Path(value)
@@ -270,6 +273,10 @@ def load_config(
         if section == "data":
             kwargs["hdf5_path"] = (base / kwargs["hdf5_path"]).resolve()
             kwargs["symbols_path"] = (base / kwargs["symbols_path"]).resolve()
+        elif section == "training" and kwargs["fixed_withheld_symbols_path"] is not None:
+            kwargs["fixed_withheld_symbols_path"] = (
+                base / kwargs["fixed_withheld_symbols_path"]
+            ).resolve()
         elif section == "artifacts":
             kwargs["root"] = (base / kwargs["root"]).resolve()
         coerced[section] = _SECTIONS[section](**kwargs)
@@ -306,6 +313,13 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("transaction-cost basis points must be nonnegative")
     if not 0.0 <= training.withheld_stock_fraction < 1.0:
         raise ConfigError("withheld_stock_fraction must be in [0, 1)")
+    if (
+        training.fixed_withheld_symbols_path is not None
+        and not training.fixed_withheld_symbols_path.is_file()
+    ):
+        raise ConfigError(
+            "fixed_withheld_symbols_path must reference an existing file"
+        )
     if not all(
         value >= 0
         for value in (
@@ -417,6 +431,8 @@ def write_config_toml(config: ExperimentConfig, path: str | Path) -> None:
     for section, values in config_dict(config).items():
         lines.append(f"[{section}]")
         for key, value in values.items():
+            if value is None:
+                continue
             if isinstance(value, bool):
                 rendered = str(value).lower()
             elif isinstance(value, str):

@@ -74,6 +74,78 @@ def test_config_rejects_unknown_keys_and_resolves_relative_paths(tmp_path) -> No
         load_config(source)
 
 
+def test_fixed_withheld_symbols_config_resolves_and_round_trips(tmp_path) -> None:
+    fixed = tmp_path / "fixed-withheld.txt"
+    fixed.write_text("AAPL\nMSFT\n")
+    source = tmp_path / "experiment.toml"
+    source.write_text(
+        """
+[data]
+hdf5_path = "market.h5"
+symbols_path = "symbols.txt"
+
+[training]
+fixed_withheld_symbols_path = "fixed-withheld.txt"
+
+[artifacts]
+root = "runs"
+""".strip()
+    )
+
+    config = load_config(source)
+    assert config.training.fixed_withheld_symbols_path == fixed.resolve()
+    destination = tmp_path / "round-trip.toml"
+    write_config_toml(config, destination)
+    assert load_config(destination).training == config.training
+
+    source.write_text(
+        """
+[training]
+fixed_withheld_symbols_path = "missing.txt"
+""".strip()
+    )
+    with pytest.raises(ConfigError, match="existing file"):
+        load_config(source)
+
+
+def test_fixed_withheld_symbols_are_included_in_total_sample(
+    synthetic_panel, tmp_path
+) -> None:
+    fixed = tmp_path / "fixed-withheld.txt"
+    fixed.write_text("AAPL\nMSFT\n")
+    fixed_symbols = experiments.load_fixed_withheld_symbols(
+        fixed, synthetic_panel.universe_symbols
+    )
+
+    first = experiments.choose_withheld_symbols(
+        synthetic_panel, 0.75, 23, fixed_symbols
+    )
+    second = experiments.choose_withheld_symbols(
+        synthetic_panel, 0.75, 23, fixed_symbols
+    )
+
+    assert first == second
+    assert len(first) == 3
+    assert set(fixed_symbols) <= set(first)
+
+    duplicate = tmp_path / "duplicate.txt"
+    duplicate.write_text("AAPL\nAAPL\n")
+    with pytest.raises(MarketDataError, match="duplicates"):
+        experiments.load_fixed_withheld_symbols(
+            duplicate, synthetic_panel.universe_symbols
+        )
+    unknown = tmp_path / "unknown.txt"
+    unknown.write_text("UNKNOWN\n")
+    with pytest.raises(MarketDataError, match="unknown symbols"):
+        experiments.load_fixed_withheld_symbols(
+            unknown, synthetic_panel.universe_symbols
+        )
+    with pytest.raises(MarketDataError, match="exceeds"):
+        experiments.choose_withheld_symbols(
+            synthetic_panel, 0.25, 23, fixed_symbols
+        )
+
+
 def test_relative_score_config_defaults_round_trips_and_is_strict(tmp_path) -> None:
     config = _config(tmp_path)
     assert config.training.relative_score_weight == 0.0

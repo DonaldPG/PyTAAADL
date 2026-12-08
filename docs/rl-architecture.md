@@ -97,6 +97,15 @@ assignment. Each seed owns one withheld set for all its epochs. Other seeds in
 `training.seeds` may receive different sampled identities; sets can overlap
 because each seed samples independently from the same loaded universe.
 
+When `training.fixed_withheld_symbols_path` is configured, the file's nonblank,
+non-comment lines are treated as fixed withheld symbols. The seed samples only
+the remaining identities needed to reach the configured
+`withheld_stock_fraction`. For example, a 503-symbol universe and a 20% target
+produce 101 withheld symbols: 31 fixed symbols plus 70 seeded symbols. The full
+panel remains available to backtesting; fixed withholding affects training only.
+Full-history CSV rows use `w_<seed>` in the `seed` column for these runs, while
+checkpoint and manifest seed identities remain numeric.
+
 ### Two-seed stock-by-year training matrix
 
 The chart shows a 10-stock example across 22 elapsed years, from 2005 through
@@ -158,6 +167,7 @@ Relevant TOML controls for these diagrams:
 | `horizon_sessions` | darker tail after each target period: label/outcome endpoint and purge |
 | `validation_lookback_policy` | `overlap` historical context or `disjoint` validation-only context |
 | `withheld_stock_fraction` | fraction of the universe excluded from one seed's training |
+| `fixed_withheld_symbols_path` | optional symbol list always included in the seed's total withheld set |
 | `minimum_selection_probability`, `number_stocks` | deterministic inference qualification and top-`K` cap |
 | `relative_score_weight` | RankNet strength alongside BCE and REINFORCE |
 | `risk_metric`, `risk_adjusted_objective_weight` | episode and checkpoint risk shaping |

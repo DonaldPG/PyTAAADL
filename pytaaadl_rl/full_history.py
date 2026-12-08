@@ -903,6 +903,11 @@ def write_full_history_csv(
     calibration_epoch: int, development_epoch: int,
     *, config: ExperimentConfig, combined_plot: Path | None = None,
 ) -> None:
+    seed_label = (
+        f"w_{seed}"
+        if config.training.fixed_withheld_symbols_path is not None
+        else str(seed)
+    )
     config_fields = (
         "lookback_sessions", "horizon_sessions", "threshold_percent",
         "minimum_selection_probability", "number_stocks", "train_start_year",
@@ -949,7 +954,7 @@ def write_full_history_csv(
                 row for row in reader
                 if not (
                     row["run_id"] == run_id
-                    and int(row["seed"]) == seed
+                    and row["seed"] == seed_label
                     and int(row["epoch"]) in epoch_rows
                 )
             ]
@@ -963,7 +968,7 @@ def write_full_history_csv(
                 if config.artifacts.epoch_backtest_plots
                 else str(combined_plot.resolve()) if combined_plot is not None else ""
             ),
-            "seed": seed, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
+            "seed": seed_label, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
             "best_development": epoch == development_epoch,
             "final_value": data["traded"]["final_value"],
             "bh_final_value": data["bh"]["final_value"], "beat_bh_percent": data["beat_bh_percent"],

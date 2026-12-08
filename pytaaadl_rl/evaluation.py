@@ -31,7 +31,7 @@ from .experiments import (
     _split_masks,
     _legacy_manifest_split,
     build_training_decisions,
-    choose_withheld_symbols,
+    choose_configured_withheld_symbols,
     load_trainer_checkpoint,
     resolve_year_split,
     split_feature_masks,
@@ -678,10 +678,8 @@ def run_baseline(
         validation_feature_mask,
         config.strategy.lookback_sessions,
     )
-    withheld = choose_withheld_symbols(
-        panel,
-        config.training.withheld_stock_fraction,
-        config.training.seed,
+    withheld = choose_configured_withheld_symbols(
+        panel, config, config.training.seed
     )
     logistic: dict[str, Any] | None = None
     if baseline == "logistic_top_k":

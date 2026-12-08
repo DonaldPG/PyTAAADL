@@ -436,13 +436,69 @@ def _split_masks(
     return train, validation, holdout
 
 
+def load_fixed_withheld_symbols(
+    path: Path | None,
+    universe: Sequence[str],
+) -> tuple[str, ...]:
+    if path is None:
+        return ()
+    symbols = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(symbols) != len(set(symbols)):
+        raise MarketDataError("fixed withheld symbol list contains duplicates")
+    unknown = sorted(set(symbols) - set(universe))
+    if unknown:
+        raise MarketDataError(
+            "fixed withheld symbol list contains unknown symbols: "
+            + ", ".join(unknown)
+        )
+    return tuple(sorted(symbols))
+
+
 def choose_withheld_symbols(
-    panel: MarketPanel, fraction: float, seed: int
+    panel: MarketPanel,
+    fraction: float,
+    seed: int,
+    fixed_symbols: Sequence[str] = (),
 ) -> tuple[str, ...]:
     universe = list(panel.universe_symbols)
     count = int(round(len(universe) * fraction))
+    fixed = set(fixed_symbols)
+    unknown = fixed - set(universe)
+    if unknown:
+        raise MarketDataError(
+            "fixed withheld symbols are absent from the training universe: "
+            + ", ".join(sorted(unknown))
+        )
+    if len(fixed) > count:
+        raise MarketDataError(
+            f"fixed withheld symbol count {len(fixed)} exceeds "
+            f"the requested total of {count}"
+        )
+    remaining = [symbol for symbol in universe if symbol not in fixed]
     rng = random.Random(seed)
-    return tuple(sorted(rng.sample(universe, min(count, len(universe)))))
+    sampled = rng.sample(remaining, min(count - len(fixed), len(remaining)))
+    return tuple(sorted((*fixed, *sampled)))
+
+
+def choose_configured_withheld_symbols(
+    panel: MarketPanel,
+    config: ExperimentConfig,
+    seed: int,
+) -> tuple[str, ...]:
+    fixed = load_fixed_withheld_symbols(
+        config.training.fixed_withheld_symbols_path,
+        panel.universe_symbols,
+    )
+    return choose_withheld_symbols(
+        panel,
+        config.training.withheld_stock_fraction,
+        seed,
+        fixed,
+    )
 
 
 def build_training_decisions(
@@ -1049,11 +1105,16 @@ def train_run(
             primary_loss = None
             all_seeds = tuple(dict.fromkeys(config.training.seeds))
             seed_training_summary: dict[int, dict[str, Any]] = {}
+            fixed_withheld = load_fixed_withheld_symbols(
+                config.training.fixed_withheld_symbols_path,
+                panel.universe_symbols,
+            )
             for seed in all_seeds:
                 withheld = choose_withheld_symbols(
                     panel,
                     config.training.withheld_stock_fraction,
                     seed,
+                    fixed_withheld,
                 )
                 training, training_meta = build_training_decisions(
                     panel,
@@ -1084,6 +1145,7 @@ def train_run(
                     [decision.stock_features for decision in strict_train]
                 )
                 seed_training_summary[seed] = {
+                    "fixed_withheld_symbols": list(fixed_withheld),
                     "withheld_symbols": list(withheld),
                     "training_decisions": len(strict_train),
                     "calibration_decisions": len(training) - split_at,
@@ -1313,6 +1375,7 @@ def train_run(
                             "scheduler_state_dict": None,
                             "run_id": manifest.run_id,
                             "threshold_percent": current_threshold,
+                            "fixed_withheld_symbols": list(fixed_withheld),
                             "withheld_symbols": list(withheld),
                         }
                     )
@@ -1343,6 +1406,7 @@ def train_run(
                         "next_threshold_percent": next_threshold,
                         "best_policy_risk": best_policy_risk,
                         "threshold_epochs_since_high": threshold_epochs_since_high,
+                        "fixed_withheld_symbols": list(fixed_withheld),
                         "withheld_symbols": list(withheld),
                     }
                     if selected:
@@ -1463,6 +1527,7 @@ def train_run(
                     seed_metrics[str(seed)] = {
                         "status": "skipped",
                         "reason": reason,
+                        "fixed_withheld_symbols": list(fixed_withheld),
                         "withheld_symbols": list(withheld),
                     }
                     append_event(run_dir, {"event": "seed_skipped", "seed": seed, "reason": reason})
@@ -1487,6 +1552,7 @@ def train_run(
                     )),
                     "training_decisions": len(strict_train),
                     "calibration": best_record["calibration"],
+                    "fixed_withheld_symbols": list(fixed_withheld),
                     "withheld_symbols": list(withheld),
                 }
                 history: dict[str, Any]
