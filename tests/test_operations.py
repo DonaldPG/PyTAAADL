@@ -1234,19 +1234,12 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     rows = [line for line in stdout.splitlines() if line.strip().startswith("0  ")]
     assert len(rows) == 6
     assert rows[2].split()[6] == "100"
-    assert [
-        line for line in stdout.splitlines()
-        if line.startswith(("best devel score:", "best cali score:", "best beat_BH2:"))
-    ] == [
-        "best devel score: seed=0 epoch=6 "
-        "traded=1,827,885,657 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
-        "beat_BH=50.0% beat_BH2=50.00%",
-        "best cali score: seed=0 epoch=3 "
-        "traded=1,827,885,654 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
-        "beat_BH=50.0% beat_BH2=50.00%",
-        "best beat_BH2: seed=0 epoch=5 "
-        "traded=1,827,885,656 sharpe=1.238 BH=3,240,255 sharpe=0.858 "
-        "beat_BH=50.0% beat_BH2=75.00%",
+    summary = stdout.split("full-history exploratory:\n", 1)[1].splitlines()[:4]
+    assert [line.split() for line in summary] == [
+        ["which", "best", "seed", "epoch", "final", "traded", "sharpe", "final", "BH", "sharpe", "beat_BH", "beat_BH2"],
+        ["devel", "score", "0", "6", "1,827,885,657", "1.238", "3,240,255", "0.858", "50.0%", "50.00%"],
+        ["cali", "score", "0", "3", "1,827,885,654", "1.238", "3,240,255", "0.858", "50.0%", "50.00%"],
+        ["beat_BH2", "0", "5", "1,827,885,656", "1.238", "3,240,255", "0.858", "50.0%", "75.00%"],
     ]
 
 

@@ -185,10 +185,11 @@ def test_plot_footer_fits_and_png_dimensions_are_constant(tmp_path, monkeypatch)
     footer = fig.texts[-1]
     footer_box = footer.get_window_extent(renderer)
     table_box = tables[0].get_window_extent(renderer)
-    assert footer.get_text().splitlines()[:3] == [
-        "full-history exploratory: development summary", "calibration summary",
+    assert footer.get_text().splitlines()[:4] == [
+        "full-history exploratory:", "development summary", "calibration summary",
         "best beat_BH2 summary",
     ]
+    assert footer.get_fontfamily() == ["monospace"]
     assert len(footer.get_text().splitlines()) >= 5
     assert footer_box.y1 < table_box.y0
     assert footer_box.y0 > 0
@@ -397,6 +398,29 @@ def test_best_beat_bh_tiebreaks_by_unrounded_final_value_then_earliest_epoch():
     assert max(reports, key=lambda epoch: full_history._best_beat_bh_key(epoch, reports[epoch])) == 3
 
 
+def test_summary_table_aligns_columns_for_large_and_unavailable_values():
+    report = {
+        "traded": {"final_value": 3_301_620_819, "sharpe": 1.363},
+        "bh": {"final_value": 3_305_761, "sharpe": 0.862},
+        "beat_bh_percent": 42.9, "beat_BH_pct": 66.67,
+    }
+    missing = {
+        **report, "traded": {"final_value": 425_559_831, "sharpe": None},
+        "beat_bh_percent": None,
+    }
+    lines = full_history.format_full_history_summary_table((
+        ("devel score", 46, 2, report),
+        ("cali score", 46, 9, missing),
+        ("beat_BH2", 46, 100, report),
+    ))
+    assert lines == [
+        "which best   seed  epoch   final traded  sharpe   final BH  sharpe      beat_BH  beat_BH2",
+        "devel score    46      2  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%",
+        "cali score     46      9    425,559,831       -  3,305,761   0.862  unavailable    66.67%",
+        "beat_BH2       46    100  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%",
+    ]
+
+
 @pytest.mark.parametrize("same_epoch", [False, True])
 def test_combined_report_keeps_both_histories_and_one_benchmark(
     tmp_path, monkeypatch, same_epoch,
@@ -439,22 +463,11 @@ def test_combined_report_keeps_both_histories_and_one_benchmark(
         plotted[0][1]["best_beat_bh"], result["beat_BH2_comparison"]["traded_values"]
     )
     np.testing.assert_array_equal(plotted[0][0][3], data["bh_values"])
-    development_summary, calibration_summary, best_summary = plotted[0][1]["summary"]
-    assert calibration_summary == (
-        "best cali score: seed=0 epoch=2 traded=110 sharpe=1.181 "
-        "BH=105 sharpe=0.858 beat_BH=50.0% beat_BH2=57.10%"
-    )
-    if same_epoch:
-        assert development_summary == calibration_summary.replace("best cali score", "best devel score")
-    else:
-        assert development_summary == (
-            "best devel score: seed=0 epoch=69 traded=120 sharpe=- "
-            "BH=105 sharpe=0.858 beat_BH=unavailable beat_BH2=66.70%"
-        )
-    assert best_summary == (
-        (calibration_summary if same_epoch else development_summary)
-        .replace("best cali score" if same_epoch else "best devel score", "best beat_BH2")
-    )
+    assert plotted[0][1]["summary"] == full_history.format_full_history_summary_table((
+        ("devel score", 0, epoch, data if same_epoch else dev_data),
+        ("cali score", 0, 2, data),
+        ("beat_BH2", 0, best_epoch, data if same_epoch else dev_data),
+    ))
 
 
 def test_combined_report_rejects_mismatched_benchmark(tmp_path):
@@ -889,15 +902,14 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
     assert (tmp_path / cal["plot"]).read_bytes().startswith(b"\x89PNG")
     summary = next(item for item in texts if item[2].startswith("full-history exploratory:"))
     summary_lines = summary[2].splitlines()
-    assert summary_lines[:2] == [
-        "full-history exploratory: " + full_history.format_full_history_summary(
-            "best devel score", 0, 39 if same_epoch else 69, dev,
-        ),
-        full_history.format_full_history_summary("best cali score", 0, 39, cal),
+    assert summary_lines[:5] == [
+        "full-history exploratory:",
+        *full_history.format_full_history_summary_table((
+            ("devel score", 0, 39 if same_epoch else 69, dev),
+            ("cali score", 0, 39, cal),
+            ("beat_BH2", 0, 39, cal),
+        )),
     ]
-    assert summary_lines[2] == full_history.format_full_history_summary(
-        "best beat_BH2", 0, 39, cal,
-    )
     (
         table_bounds,
         (summary_bounds,),
@@ -922,7 +934,8 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
             f"{config.strategy.minimum_selection_probability:g}",
         )
     ]
-    created = summary_lines[3].split(" | JSON: ", 1)[0]
+    created = next(line for line in summary_lines if line.startswith("Created (local): "))
+    created = created.split(" | JSON: ", 1)[0]
     assert "(UTC)" not in created
     assert datetime.strptime(
         created.removeprefix("Created (local): "),

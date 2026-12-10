@@ -1025,7 +1025,7 @@ def train_run(
             from .evaluation import prepare_progress_backtests, progress_policy_backtest
             from .environment import AccountingError
             from .full_history import (
-                _best_beat_bh_key, combine_full_history_reports, format_full_history_summary,
+                _best_beat_bh_key, combine_full_history_reports, format_full_history_summary_table,
                 prepare_full_history_inputs, report_full_history, split_overlay_masks,
                 write_full_history_csv,
             )
@@ -1692,21 +1692,12 @@ def train_run(
                     assert development_history is not None
                     assert best_development_record is not None
                     assert best_beat_bh_epoch is not None
-                    for label, record, report in (
-                        ("best devel score", best_development_record, development_history),
-                        ("best cali score", best_record, history),
-                        (
-                            "best beat_BH2",
-                            {"epoch": best_beat_bh_epoch},
-                            reports[best_beat_bh_epoch],
-                        ),
-                    ):
-                        print(
-                            format_full_history_summary(
-                                label, seed, int(record["epoch"]), report
-                            ),
-                            flush=True,
-                        )
+                    summary = format_full_history_summary_table((
+                        ("devel score", seed, int(best_development_record["epoch"]), development_history),
+                        ("cali score", seed, int(best_record["epoch"]), history),
+                        ("beat_BH2", seed, best_beat_bh_epoch, reports[best_beat_bh_epoch]),
+                    ))
+                    print("full-history exploratory:\n" + "\n".join(summary), flush=True)
                 else:
                     print(
                         f"full-history report unavailable for seed={seed}: {history['reason']}",

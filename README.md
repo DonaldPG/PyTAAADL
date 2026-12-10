@@ -384,9 +384,9 @@ including the training horizon purge. Darker bars mark up to one configured
 lookback of permitted history preceding each interval; validation history may
 overlap training when the overlap policy is enabled. Bars are clipped to the
 displayed dates. Existing PNGs are not updated automatically.
-Below the table, the combined plot repeats the full-history summary printed for
-the selected checkpoints and adds the best `beat_BH2` epoch; all three lines
-include `beat_BH2` and use actual account values. Per-epoch and per-seed PNGs
+Below the table, the combined plot repeats the aligned full-history summary
+printed for the selected checkpoints and the best `beat_BH2` epoch. All three
+rows include `beat_BH2` and use actual account values. Per-epoch and per-seed PNGs
 have the same dimensions and plot layout. For display
 only, plots scale histories to start at $10,000; the title's final traded value
 is also normalized. The simulation, JSON, CSV, and stdout retain the configured

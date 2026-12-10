@@ -439,20 +439,49 @@ def _executable_bh_symbols(
     return executable if len(executable) >= 15 else ()
 
 
-def format_full_history_summary(label: str, seed: int, epoch: int, report: Mapping[str, Any]) -> str:
+def _full_history_summary_values(
+    label: str, seed: int, epoch: int, report: Mapping[str, Any],
+) -> tuple[str, ...]:
     traded = report["traded"]
     bh = report["bh"]
     traded_sharpe = "-" if traded["sharpe"] is None else f"{traded['sharpe']:.3f}"
     bh_sharpe = "-" if bh["sharpe"] is None else f"{bh['sharpe']:.3f}"
     score = report["beat_bh_percent"]
     beat_bh = f"{score:.1f}%" if score is not None else "unavailable"
-    beat_bh2 = float(report["beat_BH_pct"])
     return (
-        f"{label}: seed={seed} epoch={epoch} "
-        f"traded={int(float(traded['final_value'])):,} sharpe={traded_sharpe} "
-        f"BH={int(float(bh['final_value'])):,} sharpe={bh_sharpe} "
-        f"beat_BH={beat_bh} beat_BH2={beat_bh2:.2f}%"
+        label, str(seed), str(epoch), f"{int(float(traded['final_value'])):,}",
+        traded_sharpe, f"{int(float(bh['final_value'])):,}", bh_sharpe,
+        beat_bh, f"{float(report['beat_BH_pct']):.2f}%",
     )
+
+
+def format_full_history_summary(label: str, seed: int, epoch: int, report: Mapping[str, Any]) -> str:
+    _, seed_value, epoch_value, traded, traded_sharpe, bh, bh_sharpe, beat_bh, beat_bh2 = (
+        _full_history_summary_values(label, seed, epoch, report)
+    )
+    return (
+        f"{label}: seed={seed_value} epoch={epoch_value} "
+        f"traded={traded} sharpe={traded_sharpe} BH={bh} sharpe={bh_sharpe} "
+        f"beat_BH={beat_bh} beat_BH2={beat_bh2}"
+    )
+
+
+def format_full_history_summary_table(
+    scenarios: Sequence[tuple[str, int, int, Mapping[str, Any]]],
+) -> list[str]:
+    header = (
+        "which best", "seed", "epoch", "final traded", "sharpe", "final BH",
+        "sharpe", "beat_BH", "beat_BH2",
+    )
+    rows = [header, *(_full_history_summary_values(*scenario) for scenario in scenarios)]
+    widths = [max(len(row[index]) for row in rows) for index in range(len(header))]
+    return [
+        "  ".join(
+            value.ljust(widths[index]) if index == 0 else value.rjust(widths[index])
+            for index, value in enumerate(row)
+        )
+        for row in rows
+    ]
 
 
 def split_overlay_masks(
@@ -782,11 +811,11 @@ def _plot(
     json_path = (json_path or path.with_suffix(".json")).resolve()
     footer_lines = []
     if summary is not None:
-        footer_lines.extend((f"full-history exploratory: {summary[0]}", *summary[1:]))
+        footer_lines.extend(("full-history exploratory:", *summary))
     footer_lines.extend(textwrap.wrap(f"Created (local): {created} | JSON: {json_path}", width=170))
     footer = fig.text(
         0.08, 0.105,
-        "\n".join(footer_lines), fontsize=8, va="top",
+        "\n".join(footer_lines), fontsize=8, va="top", fontfamily="monospace",
     )
     canvas.draw()
     footer_box = footer.get_window_extent(canvas.get_renderer())
@@ -856,11 +885,11 @@ def combine_full_history_reports(
             development_epoch=development_epoch,
             best_beat_bh=np.asarray(best_data["traded_values"], dtype=float),
             best_beat_bh_epoch=best_epoch,
-            summary=(
-                format_full_history_summary("best devel score", seed, development_epoch, development_data),
-                format_full_history_summary("best cali score", seed, calibration_epoch, calibration_data),
-                format_full_history_summary("best beat_BH2", seed, best_epoch, best_data),
-            ),
+            summary=format_full_history_summary_table((
+                ("devel score", seed, development_epoch, development_data),
+                ("cali score", seed, calibration_epoch, calibration_data),
+                ("beat_BH2", seed, best_epoch, best_data),
+            )),
             other_histories=other_histories,
             probability_history=[
                 (
