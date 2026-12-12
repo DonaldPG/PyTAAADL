@@ -19,7 +19,7 @@ pytaaadl-rl = "pytaaadl_rl.cli:main"
 
 [dependency-groups]
 dev = [
-  "pytest>=8.0,<9",
+  "pytest>=8.0,<10",
 ]
 
 [build-system]
