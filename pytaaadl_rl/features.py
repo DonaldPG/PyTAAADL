@@ -10,7 +10,7 @@ import numpy as np
 from torch import Tensor
 
 from .data import MarketDataError, MarketPanel, canonical_symbol
-from .splits import _permission_array
+from .splits import _permission_array, _segment_permission_array
 
 FEATURE_NAMES = (
     "return_1",
@@ -221,6 +221,9 @@ def eligibility_at_decision(
         maximum_repeated_sessions=maximum_repeated_sessions_per_month,
         atol=repeat_return_atol,
         through_date=panel.dates[decision_index],
+        permitted_sessions=_segment_permission_array(
+            len(panel.dates), permitted_sessions, decision_index,
+        ),
     )
     decision_date = panel.dates[decision_index]
     if decision_date.month == 1:
@@ -345,16 +348,17 @@ def threshold_labels(
         raise MarketDataError(f"label symbols absent from panel: {', '.join(unknown)}")
     positions = {symbol: panel.symbols.index(symbol) for symbol in chosen}
     samples: list[LabelSample] = []
-    excluded_months = panel.repeated_price_month_exclusions(
-        maximum_repeated_sessions=maximum_repeated_sessions_per_month,
-        atol=repeat_return_atol,
-    )
     for decision, fill in monthly_decision_indexes(panel):
         endpoint = fill + horizon_sessions
         if endpoint >= len(panel.dates):
             continue
         if not permitted[decision : endpoint + 1].all():
             continue
+        excluded_months = panel.repeated_price_month_exclusions(
+            maximum_repeated_sessions=maximum_repeated_sessions_per_month,
+            atol=repeat_return_atol,
+            permitted_sessions=_segment_permission_array(len(panel.dates), permitted, decision),
+        )
         values: list[tuple[str, float]] = []
         for symbol in chosen:
             if any(

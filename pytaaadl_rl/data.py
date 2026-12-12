@@ -82,7 +82,7 @@ class MarketPanel:
     hdf5_key: str = "SP500_Symbols"
     configured_symbols: tuple[str, ...] = ()
     _repeat_cache: dict[
-        tuple[int, float, date | None], dict[tuple[int, int, str], int]
+        tuple[int, float, date | None, bytes | None], dict[tuple[int, int, str], int]
     ] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -121,13 +121,22 @@ class MarketPanel:
         maximum_repeated_sessions: int = 5,
         atol: float = 1e-12,
         through_date: date | None = None,
+        permitted_sessions: Sequence[bool] | None = None,
     ) -> dict[tuple[int, int, str], int]:
-        """Return stock-month repeat counts that invalidate the entire month."""
+        """Return stock-month counts of flat or repeated price-change sessions."""
         if maximum_repeated_sessions < 0:
             raise ValueError("maximum_repeated_sessions cannot be negative")
         if not np.isfinite(atol) or atol < 0:
             raise ValueError("repeat return tolerance must be finite and nonnegative")
-        cache_key = (maximum_repeated_sessions, float(atol), through_date)
+        permitted = None
+        if permitted_sessions is not None:
+            permitted = np.asarray(permitted_sessions, dtype=bool)
+            if permitted.shape != (len(self.dates),):
+                raise ValueError("permitted_sessions must be one boolean per source session")
+        cache_key = (
+            maximum_repeated_sessions, float(atol), through_date,
+            None if permitted is None else permitted.tobytes(),
+        )
         cached = self._repeat_cache.get(cache_key)
         if cached is not None:
             return dict(cached)
@@ -143,9 +152,19 @@ class MarketPanel:
             np.isfinite(previous) & np.isfinite(current)
             & (previous > 0) & (current > 0)
         )
+        if permitted is not None:
+            valid &= (permitted[: max(0, end - 1)] & permitted[1:end])[:, None]
         returns = np.zeros_like(current)
         np.divide(current, previous, out=returns, where=valid)
         repeated = valid & np.isclose(returns - 1.0, 0.0, atol=atol, rtol=0.0)
+        changes = current - previous
+        scale = np.maximum(np.abs(previous[1:]), np.abs(current[1:]))
+        same_change = (
+            valid[:-1] & valid[1:]
+            & (np.abs(changes[1:] - changes[:-1]) <= atol * scale)
+        )
+        repeated[:-1] |= same_change
+        repeated[1:] |= same_change
         result: dict[tuple[int, int, str], int] = {}
         start = 1
         while start < end:

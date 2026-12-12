@@ -187,6 +187,10 @@ Relevant TOML controls for these diagrams:
   stock shares into the active path.
 - Repeated-price exclusions, unavailable fills, and whole-share affordability
   must remain explicit; never silently invent a quote or exposure.
+- Repeated-price exclusions count flat sessions and repeated absolute
+  price-change runs as a heuristic for possible fills in loaded quotes. Counts
+  are restricted to permitted contiguous segments for training and evaluation;
+  they do not establish quote provenance.
 - Preserve the distinction between raw execution quotes and retrospective
   repaired marks used only by exploratory full-history reports.
 - The active package does not depend on `purgatory/`.

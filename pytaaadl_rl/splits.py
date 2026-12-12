@@ -51,6 +51,23 @@ def contiguous_segments(
     return tuple(segments)
 
 
+def _segment_permission_array(
+    size: int, permitted_sessions: Sequence[bool] | None, index: int,
+) -> np.ndarray:
+    permitted = _permission_array(size, permitted_sessions)
+    if index < 0 or index >= size or not permitted[index]:
+        raise ValueError("index must identify a permitted session")
+    start = index
+    while start > 0 and permitted[start - 1]:
+        start -= 1
+    stop = index + 1
+    while stop < size and permitted[stop]:
+        stop += 1
+    result = np.zeros(size, dtype=bool)
+    result[start:stop] = True
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class PseudoPricePanel:
     """Return-preserving development prices with independent segment resets."""

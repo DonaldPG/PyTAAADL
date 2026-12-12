@@ -36,7 +36,7 @@ from .features import (
     monthly_decision_indexes,
 )
 from .policy import StockSelectionPolicy
-from .splits import PseudoPricePanel, contiguous_segments
+from .splits import PseudoPricePanel, _segment_permission_array, contiguous_segments
 from .training import (
     ReinforceTrainer,
     TrainingConfig,
@@ -523,10 +523,6 @@ def build_training_decisions(
         for number, segment in enumerate(pseudo.segments)
         for index in range(segment.start, segment.stop + 1)
     }
-    repeated_exclusions = panel.repeated_price_month_exclusions(
-        maximum_repeated_sessions=config.strategy.maximum_repeated_sessions_per_month,
-        atol=config.strategy.repeat_return_atol,
-    )
     threshold = config.strategy.threshold_percent / 100.0
     for pair_index, (decision_index, fill_index) in enumerate(pairs):
         endpoint = fill_index + config.strategy.horizon_sessions
@@ -534,6 +530,11 @@ def build_training_decisions(
             continue
         if not permitted[decision_index : endpoint + 1].all():
             continue
+        repeated_exclusions = panel.repeated_price_month_exclusions(
+            maximum_repeated_sessions=config.strategy.maximum_repeated_sessions_per_month,
+            atol=config.strategy.repeat_return_atol,
+            permitted_sessions=_segment_permission_array(len(panel.dates), permitted, fill_index),
+        )
         monthly = build_monthly_decision(
             panel,
             decision_index,

@@ -49,7 +49,7 @@ from .selection import (
     Selection,
     select_probabilities,
 )
-from .splits import PseudoPricePanel
+from .splits import PseudoPricePanel, _segment_permission_array
 
 
 def account_metrics(
@@ -252,6 +252,9 @@ def prepare_progress_backtests(
             maximum_repeated_sessions=config.strategy.maximum_repeated_sessions_per_month,
             atol=config.strategy.repeat_return_atol,
             through_date=current,
+            permitted_sessions=_segment_permission_array(
+                len(panel.dates), feature_permitted, decision_index,
+            ),
         )
         eligible_basket[current] = tuple(
             symbol for column, symbol in enumerate(panel.symbols)

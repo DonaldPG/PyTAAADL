@@ -4,8 +4,11 @@ from dataclasses import replace
 from datetime import timedelta
 
 import numpy as np
+import pandas as pd
+import pytest
 
 from pytaaadl_rl.baselines import lexicographic_top_k, no_trade
+from pytaaadl_rl.data import MarketPanel
 from pytaaadl_rl.environment import run_monthly_backtest
 from pytaaadl_rl.features import (
     build_monthly_decision,
@@ -58,6 +61,90 @@ def test_repeat_counts_match_scalar_reference_with_cutoffs(synthetic_panel) -> N
             panel.dates[300], panel.dates[-1], None,
         ):
             _check_repeat_counts_against_reference(panel, cutoff)
+
+
+@pytest.mark.parametrize("change", [0.0, 0.25, -0.25])
+def test_flat_and_linear_runs_respect_monthly_cap_and_cutoff(synthetic_panel, change):
+    month_indexes = [
+        index for index, value in enumerate(synthetic_panel.dates)
+        if value.year == 2020 and value.month == 3
+    ]
+    first = month_indexes[2]
+    matrix = synthetic_panel.adjusted_close.copy()
+    column = synthetic_panel.symbols.index("AAPL")
+    matrix[:, column] = 100.0 * np.power(1.001, np.arange(len(synthetic_panel.dates)))
+    start = matrix[first - 1, column]
+    matrix[first : first + 6, column] = start + change * np.arange(1, 7)
+    panel = replace(synthetic_panel, adjusted_close=matrix)
+    key = (2020, 3, "AAPL")
+
+    at_cap = panel.repeated_price_month_exclusions(
+        maximum_repeated_sessions=5, through_date=panel.dates[first + 4],
+    )
+    over_cap = panel.repeated_price_month_exclusions(
+        maximum_repeated_sessions=5, through_date=panel.dates[first + 5],
+    )
+    assert key not in at_cap
+    assert over_cap[key] == 6
+
+
+@pytest.mark.parametrize(
+    ("prices", "expected"),
+    [
+        ([10, 10, 10, 10], 3),
+        ([10, 11, 12, 13], 3),
+        ([10, 10, 10, 11, 12, 13], 5),
+        ([10, 11, 12, 13, 13, 13], 5),
+        ([10, 11, 12, 13, 15, 17, 19], 6),
+        ([10, 11, 12, np.nan, 14, 16, 18], 4),
+    ],
+    ids=["flat", "ramp", "flat-then-ramp", "ramp-then-flat", "different-slopes", "gap"],
+)
+def test_repeated_price_change_patterns(tmp_path, prices, expected):
+    dates = tuple(value.date() for value in pd.bdate_range(
+        "2020-03-02", periods=len(prices),
+    ))
+    panel = MarketPanel(
+        dates=dates, symbols=("A",), adjusted_close=np.asarray(prices)[:, None],
+        source_path=tmp_path / "synthetic", data_hash="synthetic",
+    )
+    assert panel.repeated_price_month_exclusions(maximum_repeated_sessions=0) == {
+        (2020, 3, "A"): expected,
+    }
+
+
+def test_training_labels_ignore_ramp_continuation_in_omitted_sessions(tmp_path):
+    dates = tuple(value.date() for value in pd.bdate_range("2020-03-02", periods=10))
+    panel = MarketPanel(
+        dates=dates, symbols=("A",), adjusted_close=np.arange(10.0, 20.0)[:, None],
+        source_path=tmp_path / "synthetic", data_hash="synthetic",
+    )
+    permitted = np.array([True] * 4 + [False] * 6)
+    labels = threshold_labels(
+        panel, 1, 0.0, permitted_sessions=permitted,
+        maximum_repeated_sessions_per_month=3,
+    )
+    assert labels[0].labels == {"A": 1.0}
+    changed = panel.adjusted_close.copy()
+    changed[4:, 0] = [40, 35, 38, 39, 43, 41]
+    assert threshold_labels(
+        replace(panel, adjusted_close=changed), 1, 0.0,
+        permitted_sessions=permitted, maximum_repeated_sessions_per_month=3,
+    ) == labels
+
+
+def test_ramp_sessions_are_counted_in_their_own_month_without_looking_ahead(tmp_path):
+    dates = tuple(value.date() for value in pd.bdate_range("2020-03-30", periods=5))
+    panel = MarketPanel(
+        dates=dates, symbols=("A",), adjusted_close=np.arange(10.0, 15.0)[:, None],
+        source_path=tmp_path / "synthetic", data_hash="synthetic",
+    )
+    assert panel.repeated_price_month_exclusions(
+        maximum_repeated_sessions=0, through_date=dates[1],
+    ) == {}
+    assert panel.repeated_price_month_exclusions(
+        maximum_repeated_sessions=0,
+    ) == {(2020, 3, "A"): 1, (2020, 4, "A"): 3}
 
 
 def _check_repeat_counts_against_reference(panel, cutoff) -> None:

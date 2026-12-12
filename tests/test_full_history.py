@@ -27,7 +27,7 @@ def history_panel(tmp_path):
     time = np.arange(len(dates))[:, None]
     rates = np.linspace(0.0001, 0.001, len(symbols))[None, :]
     prices = 20 * np.exp(time * rates)
-    prices[300:305, :3] = prices[299, :3]
+    prices[296:302, :3] = prices[295, :3]
     return MarketPanel(
         dates=dates, symbols=symbols, adjusted_close=prices,
         source_path=tmp_path / "synthetic", data_hash="synthetic",
@@ -35,10 +35,11 @@ def history_panel(tmp_path):
     )
 
 
-def test_eligibility_requires_five_consecutive_returns_and_is_causal(history_panel):
+def test_eligibility_excludes_more_than_five_repeats_and_is_causal(history_panel):
     eligible = full_history._eligible_symbols
-    assert len(eligible(history_panel, 303, 2, 1e-12)) == 17
-    assert len(eligible(history_panel, 304, 2, 1e-12)) == 14
+    assert len(eligible(history_panel, 299, 2, 1e-12)) == 17
+    assert len(eligible(history_panel, 300, 2, 1e-12)) == 17
+    assert len(eligible(history_panel, 301, 2, 1e-12)) == 14
     assert len(eligible(history_panel, 560, 2, 1e-12)) == 17
 
 
@@ -1274,8 +1275,10 @@ def liquidation_panel(tmp_path):
         "2024-02-01", "2024-02-02", "2024-02-05", "2024-02-06",
     ))
     symbols = tuple(f"S{i:02d}" for i in range(17))
-    prices = 80.0 + np.arange(17)[None, :] + np.arange(len(dates))[:, None] * 0.2
-    prices[:, 0] = 74.5 + np.arange(len(dates)) * 0.1
+    time = np.arange(len(dates))
+    variation = 0.001 * ((time - 255) ** 2 % 7)
+    prices = 80.0 + np.arange(17)[None, :] + time[:, None] * 0.2 + variation[:, None]
+    prices[:, 0] = 74.5 + time * 0.1 + variation
     prices[256, 0] = 110.0
     prices[257:261, 0] = np.nan
     prices[261:, 0] = [120.0, 121.0]
@@ -1288,6 +1291,82 @@ def _report_config(preprocess=True):
         config, data=replace(config.data, preprocess_backtest_prices=preprocess),
         strategy=replace(config.strategy, lookback_sessions=2, number_stocks=2),
         costs=replace(config.costs, commission_bps=0, slippage_bps=0, impact_bps=0),
+    )
+
+
+def test_missing_sale_price_uses_recorded_purchase_price(
+    tmp_path, liquidation_panel, monkeypatch,
+):
+    prices = liquidation_panel.adjusted_close.copy()
+    prices[256:261, 0] = np.nan
+    panel = replace(liquidation_panel, adjusted_close=prices)
+    fills = []
+    original_rebalance = full_history.rebalance
+
+    def capture_fill(state, selection, prices, **kwargs):
+        result = original_rebalance(state, selection, prices, **kwargs)
+        fills.append(result)
+        return result
+
+    monkeypatch.setattr(full_history, "rebalance", capture_fill)
+    monkeypatch.setattr(
+        full_history, "_predict_selection",
+        lambda _trainer, _panel, _config, decision_date, fill_date, eligible, **_kwargs:
+        lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date),
+    )
+    result = full_history.report_full_history(
+        panel, _report_config(False), None, tmp_path, "fixture", 0, 1, render_plot=False,
+    )
+    report = json.loads((tmp_path / result["data"]).read_text())
+    assert fills[0].fills["S00"] == 100.0
+    assert fills[1].fills["S00"] == 100.0
+    assert "S00" not in fills[1].state.shares
+    assert any(
+        event["symbol"] == "S00"
+        and event["purpose"] == "execution"
+        and event["valuation_date"] == "2024-02-02"
+        and event["source_date"] == "2024-01-03"
+        and event["price"] == 100.0
+        for event in report["price_fallbacks"]
+    )
+
+
+def test_missing_sale_uses_last_price_since_purchase_across_missing_month(
+    tmp_path, liquidation_panel, monkeypatch,
+):
+    dates = liquidation_panel.dates[:256] + tuple(date.fromisoformat(d) for d in (
+        "2024-03-01", "2024-03-04", "2024-03-05",
+    ))
+    matrix = liquidation_panel.adjusted_close[:259].copy()
+    matrix[256:258, 0] = np.nan
+    panel = replace(liquidation_panel, dates=dates, adjusted_close=matrix)
+    fills = []
+    original_rebalance = full_history.rebalance
+
+    def capture_fill(state, selection, prices, **kwargs):
+        result = original_rebalance(state, selection, prices, **kwargs)
+        fills.append(result)
+        return result
+
+    monkeypatch.setattr(full_history, "rebalance", capture_fill)
+    monkeypatch.setattr(
+        full_history, "_predict_selection",
+        lambda _trainer, _panel, _config, decision_date, fill_date, eligible, **_kwargs:
+        lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date),
+    )
+    result = full_history.report_full_history(
+        panel, _report_config(False), None, tmp_path, "fixture", 0, 1, render_plot=False,
+    )
+    report = json.loads((tmp_path / result["data"]).read_text())
+    assert fills[0].fills["S00"] == 100.0
+    assert fills[1].fills["S00"] == 100.0
+    assert "S00" not in fills[1].state.shares
+    assert any(
+        event["symbol"] == "S00" and event["purpose"] == "execution"
+        and event["valuation_date"] == "2024-03-04"
+        and event["source_date"] == "2024-01-03"
+        and event["reason"] == "holding_period_liquidation"
+        for event in report["price_fallbacks"]
     )
 
 
@@ -1561,5 +1640,13 @@ def test_shared_inputs_reuse_daily_features_without_caching_portfolio_state(
     with pytest.raises(MarketDataError, match="do not match"):
         full_history.report_full_history(
             history_panel, _report_config(False), None, tmp_path, "fixture", 0, 1,
+            prepared_inputs=inputs,
+        )
+    changed_limit = replace(
+        config, strategy=replace(config.strategy, maximum_repeated_sessions_per_month=1),
+    )
+    with pytest.raises(MarketDataError, match="do not match"):
+        full_history.report_full_history(
+            history_panel, changed_limit, None, tmp_path, "fixture", 0, 1,
             prepared_inputs=inputs,
         )

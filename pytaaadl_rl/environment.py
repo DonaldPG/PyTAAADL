@@ -14,7 +14,7 @@ import numpy as np
 from .data import MarketDataError, MarketPanel, canonical_symbol
 from .features import eligibility_at_decision, monthly_decision_indexes
 from .selection import Selection
-from .splits import contiguous_segments
+from .splits import _segment_permission_array, contiguous_segments
 
 
 class AccountingError(RuntimeError):
@@ -405,6 +405,9 @@ def run_monthly_backtest(
                 maximum_repeated_sessions=maximum_repeated_sessions_per_month,
                 atol=repeat_return_atol,
                 through_date=panel.dates[next_decision_index],
+                permitted_sessions=_segment_permission_array(
+                    len(panel.dates), permitted_sessions, next_decision_index,
+                ),
             )
             months = {
                 (value.year, value.month)

@@ -38,7 +38,7 @@ After the close on the first HDF5 trading session in a month:
 
 1. Build per-stock features using only information available by that date.
 2. Reject stocks without sufficient contiguous history.
-3. Reject a stock when more than five repeated-price, near-zero daily sessions are known by the decision date; completed historical months that exceed the limit are also removed from labels, rewards, and executable account exposure.
+3. Reject a stock when its configured monthly limit for flat or repeated price-change sessions is exceeded by the decision date; completed historical months that exceed the limit are also removed from labels, rewards, and executable account exposure.
 4. Predict each remaining stock's probability of exceeding `threshold_percent` over `horizon_sessions`.
 5. Keep only probabilities strictly greater than `minimum_selection_probability`.
 6. Rank qualifying stocks by their pre-sigmoid model logits and select the top
@@ -349,12 +349,15 @@ and is neither an out-of-sample backtest nor an independent holdout evaluation.
 
 The report starts at the first monthly decision with at least 15 candidates.
 For each decision it requires valid prices throughout the model's full feature
-history (`lookback_sessions + 252 - 1` prior sessions), and excludes any stock
-with five consecutive unchanged daily returns in that history, using the
-configured return tolerance. This report-only filter does not change the
-existing training and evaluation repeated-price rules. Decisions use the first
+history (`lookback_sessions + 252 - 1` prior sessions). Like training and
+evaluation, it excludes stocks whose prior month or observed decision-month
+history exceeds `maximum_repeated_sessions_per_month` flat or repeated absolute
+price changes. This is a heuristic for possible carried-forward or linearly
+interpolated prices in the loaded HDF5 data; it does not prove a quote was
+repaired. Decisions use the first
 trading session's close and fill on the next session. When fewer than 15 stocks
 qualify, both portfolios move to cash until enough stocks qualify again.
+Missing prices after a fill do not retroactively alter the stock selection.
 
 The traded portfolio uses the selected model and configured selection threshold.
 The red `BH` curve is an equal-weight portfolio rebalanced monthly across all
@@ -385,9 +388,9 @@ In either flag mode, an existing holding with a missing usable mark or raw
 sale quote uses the last observed valid price on or before that date in the
 same calendar month. At month-end (including the final partial month), a
 missing raw quote uses that month's last observed price rather than an
-interpolation with a later month. A preceding-month price may bridge the
-first-session decision and its next-session fill **only for complete
-liquidation**. There is no unlimited carry-forward. Newly purchased or
+interpolation with a later month. When an older quote is needed, the last
+valid observed price since the holding was purchased may be used for
+**complete liquidation only**; fallback events are recorded. Newly purchased or
 increased holdings require an actual raw fill quote; neither interpolation
 nor a stale fallback permits a buy. Impermissible retention, missing execution
 data, or a holding without an allowed observed quote makes the report
@@ -758,7 +761,7 @@ Both backtests start with the configured initial cash, select after the first
 trading-day close, fill at the next adjusted close, and use the configured
 whole-share and transaction-cost rules. The basket includes symbols with a
 valid decision price, excluding those with more than the configured maximum
-number of repeated daily prices in the preceding month. The policy additionally
+number of flat or repeated price-change sessions in the preceding month. The policy additionally
 requires its feature history. Unavailable fills are counted in the event.
 These comparisons use actual adjusted closes, not segment-normalized pseudo
 prices, and do not update model parameters. Repeatedly monitoring the
@@ -900,7 +903,7 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `number_stocks` | maximum holdings and conceptual cash/stock slots |
 | `initial_account_value` | initial model-portfolio value |
 | `commission_bps`, `slippage_bps`, `impact_bps` | modeled transaction costs |
-| `maximum_repeated_sessions_per_month` | repeated-price exclusion limit |
+| `maximum_repeated_sessions_per_month` | monthly flat or repeated price-change exclusion limit |
 | `seeds` | configured deterministic training seeds |
 | `convolution_mode` | `causal` for no-future-context convolution or `same` for symmetric padding |
 | `relative_score_weight` | optional cross-sectional RankNet loss weight |

@@ -299,7 +299,7 @@ def test_train_artifact_root_cannot_escape_configured_base(
 def test_synthetic_audit_reports_coverage_and_repeat_exclusions(tmp_path) -> None:
     dates = pd.date_range("2024-01-02", periods=10, freq="B")
     pd.DataFrame(
-        [[100.0, 20.0]] + [[100.0, 20.0 + index] for index in range(1, 10)],
+        [[100.0, 20.0]] + [[100.0, 20.0 + index ** 2] for index in range(1, 10)],
         index=dates.strftime("%Y-%m-%d"),
         columns=["AAPL", "MSFT"],
     ).to_hdf(tmp_path / "market.h5", key="SP500_Symbols")
@@ -689,6 +689,7 @@ def test_progress_comparison_uses_full_basket_and_historical_policy_features(
     values = np.column_stack(
         [100.0 + np.arange(len(dates)) * slope for slope in (0.1, 0.2, 0.3)]
     )
+    values += 0.001 * (np.arange(len(dates))[:, None] ** 2 % 7)
     values[dates < "2020-12-01", 2] = np.nan
     repeated = np.flatnonzero((dates >= "2020-12-01") & (dates <= "2020-12-10"))
     values[repeated, 2] = 100.0
