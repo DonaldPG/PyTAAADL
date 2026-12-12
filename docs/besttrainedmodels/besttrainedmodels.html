@@ -11,6 +11,8 @@
     th, td { border: 1px solid #c8c8c8; padding: 0.45rem 0.55rem; text-align: left; vertical-align: top; white-space: nowrap; }
     th { background: #f3f4f5; position: sticky; top: 0; }
     tbody tr:nth-child(even) { background: #fafafa; }
+    .cell-scroll { max-width: 18ch; overflow-x: auto; }
+    .cell-scroll.compact { max-width: 12ch; }
     .numeric { text-align: right; }
     code { white-space: nowrap; }
   </style>
@@ -18,45 +20,80 @@
 <body>
   <main>
     <h1>Best Trained Models</h1>
-    <p>This report contains the lowest-ranked epoch in column <code>CN</code> (<code>sum</code>) for each distinct <code>(run_id, seed)</code> pair, in workbook rank order. Later reruns with the same train years, seed, epoch, and final value are excluded. It stops after the row for <code>(8d4db1668adf8ad8, 23)</code> is included.</p>
-    <p>The table contains the requested columns A-T and W. Training/validation year pairs are combined into one column each.</p>
-    <p>These results are experimental and educational. They are not financial advice, and do not guarantee future performance.</p>
+    <p>The 17 entries retain the original workbook selection and order through row 65. Their values and plots below come from later recreated runs; the order is not a ranking of the recreated results.</p>
+    <p>Ranks identify the selected workbook entries. Local recreation configurations may differ from the versions tracked in this repository.</p>
+    <p>Values, including withholding fields and <code>train_score</code>, come from the recreated runs' full-history results. Training and validation year pairs are combined. A <code>w_</code> seed prefix records a fixed-withholding run.</p>
+    <p>Ranks 8 and 11 train for 26 epochs to permit full-history reporting; their workbook targets are epochs 2 and 22 respectively. The original manifest for rank 2 is unavailable, so its unlisted settings could not be verified against that run.</p>
+    <p>Each plot shows the listed recreated run, seed, and epoch. Plot account values are normalized to $10,000; table values use the configured initial account value.</p>
+    <p>These full-history results are exploratory and can include locked-holdout dates; they are not independent holdout tests. They are experimental and educational, not financial advice, and do not guarantee future performance.</p>
     <div class="table-wrapper">
       <table>
         <thead>
           <tr>
+            <th>Rank</th>
             <th>Datetime</th>
-            <th>Run ID</th>
-            <th>JSON file</th>
-            <th>Backtest plot</th>
-            <th class="numeric">Lookback sessions</th>
-            <th class="numeric">Horizon sessions</th>
-            <th class="numeric">Threshold %</th>
-            <th class="numeric">Minimum selection probability</th>
-            <th class="numeric">Stocks</th>
-            <th>Train years</th>
-            <th>Validation years</th>
-            <th>Adaptive threshold</th>
-            <th class="numeric">Increase</th>
-            <th class="numeric">Decrease</th>
-            <th class="numeric">Patience</th>
-            <th class="numeric">Minimum</th>
-            <th class="numeric">Seed</th>
-            <th class="numeric">Epoch</th>
-            <th class="numeric">Final value</th>
+            <th>Run<br>ID</th>
+            <th>JSON<br>file</th>
+            <th>Backtest<br>plot</th>
+            <th>Lookback<br>sessions</th>
+            <th>Horizon<br>sessions</th>
+            <th>Threshold<br>%</th>
+            <th>Minimum<br>selection<br>probability</th>
+            <th>Stocks</th>
+            <th>Withheld<br>stock<br>fraction</th>
+            <th>Fixed withheld<br>symbols path</th>
+            <th>Train<br>years</th>
+            <th>Validation<br>years</th>
+            <th>Adaptive<br>threshold</th>
+            <th>Increase</th>
+            <th>Decrease</th>
+            <th>Patience</th>
+            <th>Minimum</th>
+            <th>Seed</th>
+            <th>Epoch</th>
+            <th>Final<br>value</th>
+            <th>Train<br>score</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td>2026-12-06_16-35</td>
-            <td><code>a70cf569ebc1b991</code></td>
-            <td><code>full-history-seed-46-epoch-00003.json</code></td>
-            <td><a href="assets/a70cf569ebc1b991-full-history-seed-46-epoch-00003.png">full-history-seed-46-epoch-00003.png</a></td>
+            <td class="numeric">1</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_02-27</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>170bff87b465f2dd</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-42-epoch-00013.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/170bff87b465f2dd-full-history-seed-42-epoch-00013.png">full-history-seed-42-epoch-00013.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">1</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>42</td>
+            <td class="numeric">13</td>
+            <td class="numeric">4,226,034,422</td>
+            <td class="numeric">0.905</td>
+          </tr>
+          <tr>
+            <td class="numeric">2</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_02-29</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>28ddc5dacca59e5a</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00003.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/28ddc5dacca59e5a-full-history-seed-46-epoch-00003.png">full-history-seed-46-epoch-00003.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
             <td class="numeric">2</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td>docs/besttrainedmodels/fixed_withheld_symbols.txt</td>
             <td>2007-2008</td>
             <td>2019-2023</td>
             <td>true</td>
@@ -64,41 +101,24 @@
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">46</td>
+            <td>w_46</td>
             <td class="numeric">3</td>
-            <td class="numeric">2,029,527,263.92</td>
+            <td class="numeric">998,853,287</td>
+            <td class="numeric">0.571</td>
           </tr>
           <tr>
-            <td>2026-12-06_19-29</td>
-            <td><code>72d5895b813712e7</code></td>
-            <td><code>full-history-seed-46-epoch-00004.json</code></td>
-            <td><a href="assets/72d5895b813712e7-full-history-seed-46-epoch-00004.png">full-history-seed-46-epoch-00004.png</a></td>
+            <td class="numeric">3</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_02-32</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>63c9190e07b8e5e7</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00003.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/63c9190e07b8e5e7-full-history-seed-46-epoch-00003.png">full-history-seed-46-epoch-00003.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
             <td class="numeric">2</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
-            <td>2010-2013</td>
-            <td>2019-2023</td>
-            <td>true</td>
-            <td class="numeric">0.01</td>
-            <td class="numeric">0.005</td>
-            <td class="numeric">6</td>
-            <td class="numeric">0</td>
-            <td class="numeric">46</td>
-            <td class="numeric">4</td>
-            <td class="numeric">2,551,759,808.94</td>
-          </tr>
-          <tr>
-            <td>2026-12-06_15-09</td>
-            <td><code>a70cf569ebc1b991</code></td>
-            <td><code>full-history-seed-42-epoch-00014.json</code></td>
-            <td><a href="assets/a70cf569ebc1b991-full-history-seed-42-epoch-00014.png">full-history-seed-42-epoch-00014.png</a></td>
-            <td class="numeric">252</td>
-            <td class="numeric">21</td>
-            <td class="numeric">2</td>
-            <td class="numeric">0.0002</td>
-            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
             <td>2007-2008</td>
             <td>2019-2023</td>
             <td>true</td>
@@ -106,41 +126,49 @@
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">42</td>
-            <td class="numeric">14</td>
-            <td class="numeric">2,502,059,671.71</td>
+            <td>46</td>
+            <td class="numeric">3</td>
+            <td class="numeric">2,029,527,264</td>
+            <td class="numeric">0.810</td>
           </tr>
           <tr>
-            <td>2026-12-06_10-50</td>
-            <td><code>72d5895b813712e7</code></td>
-            <td><code>full-history-seed-25-epoch-00047.json</code></td>
-            <td><a href="assets/72d5895b813712e7-full-history-seed-25-epoch-00047.png">full-history-seed-25-epoch-00047.png</a></td>
+            <td class="numeric">4</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_02-34</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>f27d80c00e454938</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00004.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/f27d80c00e454938-full-history-seed-46-epoch-00004.png">full-history-seed-46-epoch-00004.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
-            <td class="numeric">2</td>
+            <td class="numeric">1</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
-            <td>2010-2013</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2007-2008</td>
             <td>2019-2023</td>
             <td>true</td>
             <td class="numeric">0.01</td>
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">25</td>
-            <td class="numeric">47</td>
-            <td class="numeric">3,998,039,278.61</td>
+            <td>46</td>
+            <td class="numeric">4</td>
+            <td class="numeric">1,813,289,461</td>
+            <td class="numeric">0.810</td>
           </tr>
           <tr>
-            <td>2026-12-07_00-08</td>
-            <td><code>8d4db1668adf8ad8</code></td>
-            <td><code>full-history-seed-46-epoch-00009.json</code></td>
-            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-46-epoch-00009.png">full-history-seed-46-epoch-00009.png</a></td>
+            <td class="numeric">5</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_02-51</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>d35826cc188e97c1</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-85-epoch-00072.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/d35826cc188e97c1-full-history-seed-85-epoch-00072.png">full-history-seed-85-epoch-00072.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
-            <td class="numeric">2</td>
+            <td class="numeric">3</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
             <td>2007-2013</td>
             <td>2019-2023</td>
             <td>true</td>
@@ -148,20 +176,149 @@
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">46</td>
+            <td>85</td>
+            <td class="numeric">72</td>
+            <td class="numeric">4,302,663,451</td>
+            <td class="numeric">0.762</td>
+          </tr>
+          <tr>
+            <td class="numeric">6</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-08</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>8a9c6a4ab965b3ef</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-85-epoch-00072.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/8a9c6a4ab965b3ef-full-history-seed-85-epoch-00072.png">full-history-seed-85-epoch-00072.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">1</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>85</td>
+            <td class="numeric">72</td>
+            <td class="numeric">4,154,652,203</td>
+            <td class="numeric">0.714</td>
+          </tr>
+          <tr>
+            <td class="numeric">7</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-12</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>4e259f516b3e1a1e</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00004.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/4e259f516b3e1a1e-full-history-seed-46-epoch-00004.png">full-history-seed-46-epoch-00004.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>46</td>
+            <td class="numeric">4</td>
+            <td class="numeric">2,551,759,809</td>
+            <td class="numeric">0.714</td>
+          </tr>
+          <tr>
+            <td class="numeric">8</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-18</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>df2d763fa3bae04b</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00002.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/df2d763fa3bae04b-full-history-seed-46-epoch-00002.png">full-history-seed-46-epoch-00002.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">1</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>46</td>
+            <td class="numeric">2</td>
+            <td class="numeric">2,101,023,741</td>
+            <td class="numeric">0.714</td>
+          </tr>
+          <tr>
             <td class="numeric">9</td>
-            <td class="numeric">1,782,611,324.55</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-22</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>9857c222795a7dd2</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00004.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/9857c222795a7dd2-full-history-seed-46-epoch-00004.png">full-history-seed-46-epoch-00004.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">1</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>46</td>
+            <td class="numeric">4</td>
+            <td class="numeric">2,387,410,879</td>
+            <td class="numeric">0.714</td>
           </tr>
           <tr>
-            <td>2026-12-06_17-49</td>
-            <td><code>72d5895b813712e7</code></td>
-            <td><code>full-history-seed-42-epoch-00012.json</code></td>
-            <td><a href="assets/72d5895b813712e7-full-history-seed-42-epoch-00012.png">full-history-seed-42-epoch-00012.png</a></td>
+            <td class="numeric">10</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-26</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>9ff43c22adead868</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-42-epoch-00014.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/9ff43c22adead868-full-history-seed-42-epoch-00014.png">full-history-seed-42-epoch-00014.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
             <td class="numeric">2</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
+            <td>2007-2008</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>42</td>
+            <td class="numeric">14</td>
+            <td class="numeric">2,502,059,672</td>
+            <td class="numeric">0.667</td>
+          </tr>
+          <tr>
+            <td class="numeric">11</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-33</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>837fb6cc73185181</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00022.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/837fb6cc73185181-full-history-seed-46-epoch-00022.png">full-history-seed-46-epoch-00022.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">3</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
             <td>2010-2013</td>
             <td>2019-2023</td>
             <td>true</td>
@@ -169,83 +326,24 @@
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">42</td>
-            <td class="numeric">12</td>
-            <td class="numeric">1,310,788,031.42</td>
-          </tr>
-          <tr>
-            <td>2026-12-07_20-05</td>
-            <td><code>8d4db1668adf8ad8</code></td>
-            <td><code>full-history-seed-85-epoch-00067.json</code></td>
-            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-85-epoch-00067.png">full-history-seed-85-epoch-00067.png</a></td>
-            <td class="numeric">252</td>
-            <td class="numeric">21</td>
-            <td class="numeric">2</td>
-            <td class="numeric">0.0002</td>
-            <td class="numeric">11</td>
-            <td>2007-2013</td>
-            <td>2019-2023</td>
-            <td>true</td>
-            <td class="numeric">0.01</td>
-            <td class="numeric">0.005</td>
-            <td class="numeric">6</td>
-            <td class="numeric">0</td>
-            <td class="numeric">85</td>
-            <td class="numeric">67</td>
-            <td class="numeric">3,229,911,462.09</td>
-          </tr>
-          <tr>
-            <td>2026-12-06_11-55</td>
-            <td><code>8d4db1668adf8ad8</code></td>
-            <td><code>full-history-seed-22-epoch-00079.json</code></td>
-            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-22-epoch-00079.png">full-history-seed-22-epoch-00079.png</a></td>
-            <td class="numeric">252</td>
-            <td class="numeric">21</td>
-            <td class="numeric">2</td>
-            <td class="numeric">0.0002</td>
-            <td class="numeric">11</td>
-            <td>2007-2013</td>
-            <td>2019-2023</td>
-            <td>true</td>
-            <td class="numeric">0.01</td>
-            <td class="numeric">0.005</td>
-            <td class="numeric">6</td>
-            <td class="numeric">0</td>
+            <td>46</td>
             <td class="numeric">22</td>
-            <td class="numeric">79</td>
-            <td class="numeric">781,487,329.77</td>
+            <td class="numeric">1,464,855,973</td>
+            <td class="numeric">0.619</td>
           </tr>
           <tr>
-            <td>2026-12-07_03-13</td>
-            <td><code>72d5895b813712e7</code></td>
-            <td><code>full-history-seed-64-epoch-00016.json</code></td>
-            <td><a href="assets/72d5895b813712e7-full-history-seed-64-epoch-00016.png">full-history-seed-64-epoch-00016.png</a></td>
+            <td class="numeric">12</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-37</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>eb6251aa9e315f2d</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00006.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/eb6251aa9e315f2d-full-history-seed-46-epoch-00006.png">full-history-seed-46-epoch-00006.png</a></div></td>
             <td class="numeric">252</td>
             <td class="numeric">21</td>
             <td class="numeric">2</td>
             <td class="numeric">0.0002</td>
             <td class="numeric">11</td>
-            <td>2010-2013</td>
-            <td>2019-2023</td>
-            <td>true</td>
-            <td class="numeric">0.01</td>
-            <td class="numeric">0.005</td>
-            <td class="numeric">6</td>
-            <td class="numeric">0</td>
-            <td class="numeric">64</td>
-            <td class="numeric">16</td>
-            <td class="numeric">2,070,705,032.77</td>
-          </tr>
-          <tr>
-            <td>2026-12-06_12-18</td>
-            <td><code>8d4db1668adf8ad8</code></td>
-            <td><code>full-history-seed-23-epoch-00036.json</code></td>
-            <td><a href="assets/8d4db1668adf8ad8-full-history-seed-23-epoch-00036.png">full-history-seed-23-epoch-00036.png</a></td>
-            <td class="numeric">252</td>
-            <td class="numeric">21</td>
-            <td class="numeric">2</td>
-            <td class="numeric">0.0002</td>
-            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
             <td>2007-2013</td>
             <td>2019-2023</td>
             <td>true</td>
@@ -253,9 +351,135 @@
             <td class="numeric">0.005</td>
             <td class="numeric">6</td>
             <td class="numeric">0</td>
-            <td class="numeric">23</td>
+            <td>46</td>
+            <td class="numeric">6</td>
+            <td class="numeric">1,848,376,604</td>
+            <td class="numeric">0.667</td>
+          </tr>
+          <tr>
+            <td class="numeric">13</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-48</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>ddfffc99c12dc97a</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-25-epoch-00047.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/ddfffc99c12dc97a-full-history-seed-25-epoch-00047.png">full-history-seed-25-epoch-00047.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>25</td>
+            <td class="numeric">47</td>
+            <td class="numeric">3,998,039,279</td>
+            <td class="numeric">0.619</td>
+          </tr>
+          <tr>
+            <td class="numeric">14</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_03-53</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>30055170101e1520</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-42-epoch-00012.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/30055170101e1520-full-history-seed-42-epoch-00012.png">full-history-seed-42-epoch-00012.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
+            <td>2010-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>42</td>
+            <td class="numeric">12</td>
+            <td class="numeric">1,310,788,031</td>
+            <td class="numeric">0.619</td>
+          </tr>
+          <tr>
+            <td class="numeric">15</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_04-01</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>24107ee94126a50c</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-23-epoch-00040.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/24107ee94126a50c-full-history-seed-23-epoch-00040.png">full-history-seed-23-epoch-00040.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">1</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2007-2008</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>23</td>
+            <td class="numeric">40</td>
+            <td class="numeric">2,731,086,189</td>
+            <td class="numeric">0.571</td>
+          </tr>
+          <tr>
+            <td class="numeric">16</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_04-04</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>88d51dbe45f568c8</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-46-epoch-00006.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/88d51dbe45f568c8-full-history-seed-46-epoch-00006.png">full-history-seed-46-epoch-00006.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">3</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.5</td>
+            <td></td>
+            <td>2007-2008</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>46</td>
+            <td class="numeric">6</td>
+            <td class="numeric">810,945,620</td>
+            <td class="numeric">0.619</td>
+          </tr>
+          <tr>
+            <td class="numeric">17</td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Datetime (scroll horizontally)">2026-12-11_04-14</div></td>
+            <td><div class="cell-scroll compact" tabindex="0" role="region" aria-label="Run ID (scroll horizontally)"><code>7cd1df6239c07ca1</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="JSON file (scroll horizontally)"><code>full-history-seed-23-epoch-00036.json</code></div></td>
+            <td><div class="cell-scroll" tabindex="0" role="region" aria-label="Backtest plot (scroll horizontally)"><a href="assets/7cd1df6239c07ca1-full-history-seed-23-epoch-00036.png">full-history-seed-23-epoch-00036.png</a></div></td>
+            <td class="numeric">252</td>
+            <td class="numeric">21</td>
+            <td class="numeric">2</td>
+            <td class="numeric">0.0002</td>
+            <td class="numeric">11</td>
+            <td class="numeric">0.2</td>
+            <td></td>
+            <td>2007-2013</td>
+            <td>2019-2023</td>
+            <td>true</td>
+            <td class="numeric">0.01</td>
+            <td class="numeric">0.005</td>
+            <td class="numeric">6</td>
+            <td class="numeric">0</td>
+            <td>23</td>
             <td class="numeric">36</td>
-            <td class="numeric">1,027,629,574.30</td>
+            <td class="numeric">1,027,629,574</td>
+            <td class="numeric">0.619</td>
           </tr>
         </tbody>
       </table>
