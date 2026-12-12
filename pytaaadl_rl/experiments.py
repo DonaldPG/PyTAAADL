@@ -11,7 +11,7 @@ import random
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -1571,6 +1571,7 @@ def train_run(
                 shared_inputs = None
                 reports: dict[int, dict[str, Any]] = {}
                 best_beat_bh_epoch: int | None = None
+                best_train_score_epoch: int | None = None
                 try:
                     if best_development_record is None:
                         raise MarketDataError(
@@ -1587,7 +1588,8 @@ def train_run(
                         ),
                     )
                     ordered_records = sorted(
-                        seed_records, key=lambda item: int(item["epoch"])
+                        (record for record in seed_records if not record.get("pruned")),
+                        key=lambda item: int(item["epoch"]),
                     )
                     progress_total = len(ordered_records) + 1
                     print(
@@ -1638,6 +1640,7 @@ def train_run(
                         reports, key=lambda epoch: _best_beat_bh_key(epoch, reports[epoch])
                     )
                     best_beat_bh_value = reports[best_beat_bh_epoch]["beat_BH_pct"]
+                    best_train_score_epoch = _best_train_score_epoch(reports)
                     combined_plot = (
                         run_dir / f"full-history-seed-{seed}-all-epochs.png"
                         if config.artifacts.seed_backtest_plot else None
@@ -1665,15 +1668,30 @@ def train_run(
                         ],
                     )
                     if combined_plot is not None:
-                        if config.artifacts.epoch_backtest_plots:
+                        if history.get(
+                            "plot_created", config.artifacts.epoch_backtest_plots is True
+                        ):
                             history["combined_plot"] = combined_plot.name
                         else:
+                            history["plot"] = combined_plot.name
+                        if config.artifacts.epoch_backtest_plots is not True:
                             write_full_history_csv(
                                 run_dir, manifest.run_id, seed, list(reports.values()),
                                 calibration_epoch, development_epoch, config=config,
                                 combined_plot=combined_plot,
                             )
-                            history["plot"] = combined_plot.name
+                    if config.artifacts.epoch_backtest_plots == "score":
+                        _prune_low_score_epochs(
+                            run_dir, manifest, seed, ordered_records, reports,
+                            config.artifacts.score_min_train_score,
+                            protected={
+                                calibration_epoch,
+                                development_epoch,
+                                best_beat_bh_epoch,
+                                best_train_score_epoch,
+                                max(int(item["epoch"]) for item in seed_records),
+                            },
+                        )
                     print(
                         _full_history_progress(
                             seed, progress_total, progress_total, "complete"
@@ -1692,10 +1710,15 @@ def train_run(
                     assert development_history is not None
                     assert best_development_record is not None
                     assert best_beat_bh_epoch is not None
+                    assert best_train_score_epoch is not None
                     summary = format_full_history_summary_table((
                         ("devel score", seed, int(best_development_record["epoch"]), development_history),
                         ("cali score", seed, int(best_record["epoch"]), history),
                         ("beat_BH2", seed, best_beat_bh_epoch, reports[best_beat_bh_epoch]),
+                        (
+                            "train_score", seed, best_train_score_epoch,
+                            reports[best_train_score_epoch],
+                        ),
                     ))
                     print("full-history exploratory:\n" + "\n".join(summary), flush=True)
                 else:
@@ -1769,6 +1792,61 @@ def train_run(
             save_manifest(run_dir, manifest)
             append_event(run_dir, {"event": "training_failed", "error": manifest.error})
             raise
+
+
+def _best_train_score_epoch(reports: Mapping[int, Mapping[str, Any]]) -> int:
+    return max(
+        reports,
+        key=lambda epoch: (
+            float(reports[epoch]["train_score"]),
+            float(reports[epoch]["traded"]["final_value"]),
+            -epoch,
+        ),
+    )
+
+
+def _prune_low_score_epochs(
+    run_dir: Path,
+    manifest: RunManifest,
+    seed: int,
+    records: Sequence[dict[str, Any]],
+    reports: Mapping[int, Mapping[str, Any]],
+    minimum_score: float,
+    *,
+    protected: set[int],
+) -> list[int]:
+    """Delete checkpoint and report files for unprotected epochs below the score cutoff."""
+    pruned = []
+    for record in records:
+        epoch = int(record["epoch"])
+        report = reports.get(epoch)
+        if (
+            report is None
+            or epoch in protected
+            or float(report["train_score"]) >= minimum_score
+        ):
+            continue
+        for name in (record["path"], report["data"], report["plot"]):
+            (run_dir / str(name)).unlink(missing_ok=True)
+        record["pruned"] = True
+        pruned.append(epoch)
+    if pruned:
+        save_manifest(run_dir, manifest)
+        append_event(
+            run_dir,
+            {
+                "event": "low_score_epochs_pruned",
+                "seed": seed,
+                "epochs": pruned,
+                "minimum_train_score": minimum_score,
+            },
+        )
+        print(
+            f"pruned {len(pruned)} epoch(s) below train_score {minimum_score} "
+            f"for seed={seed}",
+            flush=True,
+        )
+    return pruned
 
 
 def _latest_checkpoint(run_dir: Path) -> Path:

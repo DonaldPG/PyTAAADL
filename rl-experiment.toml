@@ -57,4 +57,6 @@ adaptive_threshold_maximum = 2.0
 root = "../pyTAAA_runs/rl-mode"
 holdout_approved = false
 seed_backtest_plot = true
-epoch_backtest_plots = false
+epoch_backtest_plots = "score"
+score_threshold_sharpe_gain_dd = [1.65, 0.5, -0.0725]
+score_min_train_score = 0.5

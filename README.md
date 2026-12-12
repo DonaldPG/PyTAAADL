@@ -288,6 +288,43 @@ interrupted run. `--recover-failed` recreates a failed run only when no
 checkpoints exist. Recovery does not silently reinterpret incompatible
 checkpoints.
 
+#### Recreating the ranked workbook models
+
+[recreate_best_runs.sh](recreate_best_runs.sh) runs the 17 numbered recreation
+TOMLs into `../pyTAAA_runs/train_best`. Their numbering retains the existing
+workbook rank order, excluding duplicate results as shown in
+[the current model table](docs/besttrainedmodels/besttrainedmodels.md).
+
+The comparison against `best_trained_models_score.xlsx` found that
+[configuration 08](rl-experiment-best_08.toml) and
+[configuration 11](rl-experiment-best_11.toml) stopped at epoch 2 without a
+finite calibration checkpoint. This skips CSV/report generation for the seed.
+Both configurations now train through epoch 26, the selected calibration
+epoch in their original runs (their first finite score was at epoch 25).
+Their current workbook comparison targets are **epoch 2** for rank 08 and
+**epoch 22** for rank 11, not necessarily the later automatically selected checkpoint. Numerical reproduction is
+not guaranteed even with matching settings.
+
+To run only these two configurations, from the repository root:
+
+```bash
+for config in rl-experiment-best_08.toml rl-experiment-best_11.toml; do
+  uv run pytaaadl-rl train --config "$config" --set training.device=auto
+done
+```
+
+The existing 26-epoch recreations already contain both target CSV rows; rerunning
+them is not required merely because the ranking changed. If another run is
+desired, these are new runs, not continuations: do not use `--resume` with the old
+two-epoch run IDs. Existing runs are retained in their original directories,
+and new rows are appended to `train_best/full-history-epochs.csv`. Compare the
+new run IDs at seed 46 and the target epochs above. Later epochs generate additional rows.
+Rank 02 uses fixed withholding with
+`fixed_withheld_symbols_path = "docs/besttrainedmodels/fixed_withheld_symbols.txt"`
+and `withheld_stock_fraction = 0.5`.
+Rank 02's original manifest is unavailable, so its unlisted settings cannot
+be verified against the original run.
+
 The branch can also create deterministic sampled TOML variants from a base
 configuration:
 
@@ -357,15 +394,24 @@ data, or a holding without an allowed observed quote makes the report
 explicitly unavailable. This fallback does not apply outside this report.
 
 `[artifacts].seed_backtest_plot` defaults to `true`, and
-`[artifacts].epoch_backtest_plots` defaults to `false`. They can be enabled
-independently:
+`[artifacts].epoch_backtest_plots` defaults to `"score"`. The epoch setting can
+also be `true` (plot every epoch) or `false` (no epoch plots):
 
 - The seed plot compares the calibration-selected epoch, the best
   development-score checkpoint, the highest `beat_BH2` epoch (green dotted
-  line), and BH, with other epochs as thin gray lines. Labels identify the
-  highlighted epochs; if they are the same, their curves overlap.
+  line), the highest `train_score` epoch (thick red dash-dot line), and BH,
+  with other epochs as thin gray lines. Labels identify the highlighted epochs;
+  if they are the same, their curves overlap.
 - Each epoch plot shows that epoch's traded portfolio and BH, with a lower
-  histogram based on that epoch's eligible probabilities.
+  histogram based on that epoch's eligible probabilities. In `"score"` mode, an
+  epoch plot is created only when `train_score` is above
+  `score_min_train_score` (default 0.5).
+- In `"score"` mode, after the CSV rows and combined plot are written, epochs
+  with `train_score` below `score_min_train_score` have their checkpoint,
+  full-history JSON, and any epoch PNG deleted. The calibration-selected,
+  best-development, best `beat_BH2`, best `train_score`, and latest epochs are
+  always kept. Pruned manifest records remain with `"pruned": true` and keep
+  their CSV rows; resumed runs skip them in later full-history reports.
 - When both are enabled, each epoch is backtested only once and its results
   are shared. When both are disabled, the exploratory full-history backtests
   and their JSON, CSV rows, and plots are skipped; ordinary training and
@@ -375,9 +421,12 @@ The run directory uses `full-history-seed-<seed>-epoch-<epoch>.png` for each
 epoch plot, with a zero-padded epoch number, and matching per-epoch JSON
 reports with daily values and monthly comparisons. The summary plot is
 `full-history-seed-<seed>-all-epochs.png` and references the calibration JSON,
-which also contains the development and best `beat_BH2` comparisons. More plots increase reporting
+which also contains the development, best `beat_BH2`, and best `train_score`
+comparisons. Ties for `train_score` select the largest final traded value, then
+the earliest epoch. More plots increase reporting
 time and disk usage. Both settings can also be supplied via
-`--set artifacts.<setting>=true` or `false`.
+`--set artifacts.<setting>=true` or `false`; epoch plots also accept
+`--set artifacts.epoch_backtest_plots=score`.
 
 Yellow and blue bars show the resolved training and validation session masks,
 including the training horizon purge. Darker bars mark up to one configured
@@ -385,8 +434,9 @@ lookback of permitted history preceding each interval; validation history may
 overlap training when the overlap policy is enabled. Bars are clipped to the
 displayed dates. Existing PNGs are not updated automatically.
 Below the table, the combined plot repeats the aligned full-history summary
-printed for the selected checkpoints and the best `beat_BH2` epoch. All three
-rows include `beat_BH2` and use actual account values. Per-epoch and per-seed PNGs
+printed for the selected checkpoints, the best `beat_BH2` epoch, and the best
+`train_score` epoch. All four rows include `beat_BH2` and `train_score` columns
+and use actual account values. Per-epoch and per-seed PNGs
 have the same dimensions and plot layout. For display
 only, plots scale histories to start at $10,000; the title's final traded value
 is also normalized. The simulation, JSON, CSV, and stdout retain the configured
@@ -406,7 +456,8 @@ creation time. A year is 252 sessions; annualized profit for both models and BH 
 observations show `-`.
 After each epoch, `full-history-epochs.csv` in the parent of the run directory
 receives one row with local report time, run ID, report JSON filename, absolute
-backtest PNG path, the configured strategy, training and validation years, and
+backtest PNG path, the configured strategy, `withheld_stock_fraction`,
+`fixed_withheld_symbols_path`, training and validation years, and
 adaptive-threshold parameters,
 seed, epoch, best-model flags, final model and BH values, and overall
 `beat_bh_percent`.
@@ -414,11 +465,16 @@ It also contains model and BH Sharpe, annualized gain, and average drawdown
 for each of the seven table periods, plus `beat_BH_pct`, the percentage of the
 21 table metrics where the model exceeds BH. For this comparison, a less
 negative average drawdown is better. Gains and drawdowns are decimal fractions;
-unavailable period metrics are empty and do not count as beating BH. Re-running
+unavailable period metrics are empty and do not count as beating BH.
+`train_score`, after `beat_BH_pct`, is the fraction of the 21 model metrics
+strictly above `[artifacts].score_threshold_sharpe_gain_dd` (default
+`[1.65, 0.5, -0.0725]` for Sharpe, annualized gain, and average drawdown).
+Unavailable metrics score zero. Re-running
 an epoch replaces only that run and seed's matching row rather than duplicating
-it; other runs can share the CSV. When epoch plots are disabled, the path is
+it; other runs can share the CSV. When an epoch plot is not created, the path is
 filled with the shared seed plot after it is created; until then it is empty.
-Existing rows from the previous CSV schema are retained with empty new fields.
+Existing rows from previous CSV schemas are retained; their `train_score` is
+recomputed from stored model metrics, and other new fields are empty.
 The plot identifies retrospective repaired marks when enabled. JSON records
 the preprocessing policy, per-symbol repair counts, and individual observed
 fallback events (portfolio, purpose, valuation/source dates, symbol, price,
@@ -857,7 +913,9 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `preprocess_backtest_prices` | retrospectively repair full-history report marks in memory; never rewrite quote data |
 | `holdout_approved` | required locked-holdout permission |
 | `seed_backtest_plot` | create the combined exploratory full-history PNG per seed (default `true`) |
-| `epoch_backtest_plots` | create separate exploratory full-history PNGs per epoch (default `false`) |
+| `epoch_backtest_plots` | per-epoch exploratory full-history PNGs: `true`, `false`, or `"score"` to plot epochs above `score_min_train_score` and prune unprotected epochs below it (default `"score"`) |
+| `score_threshold_sharpe_gain_dd` | `train_score` thresholds for Sharpe, annualized gain, and average drawdown (default `[1.65, 0.5, -0.0725]`) |
+| `score_min_train_score` | `"score"` mode plot and prune cutoff, from 0 to 1 (default `0.5`) |
 
 Unknown TOML keys are rejected. Relative paths resolve from the TOML file directory.
 

@@ -398,6 +398,40 @@ def test_best_beat_bh_tiebreaks_by_unrounded_final_value_then_earliest_epoch():
     assert max(reports, key=lambda epoch: full_history._best_beat_bh_key(epoch, reports[epoch])) == 3
 
 
+def test_train_score_requires_each_metric_strictly_above_its_threshold(monkeypatch):
+    thresholds = (1.65, 0.50, -0.0725)
+    monkeypatch.setattr(full_history, "_period_metrics", lambda *_args: (1.65, 0.51, None))
+    assert full_history._train_score(np.ones(2), thresholds) == pytest.approx(1 / 3)
+    monkeypatch.setattr(full_history, "_period_metrics", lambda *_args: (1.66, 0.50, -0.07))
+    assert full_history._train_score(np.ones(2), thresholds) == pytest.approx(2 / 3)
+    assert full_history._train_score(np.ones(2), (1.7, 0.4, -0.08)) == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize(("score", "created"), [(0.5, False), (0.51, True)])
+def test_score_mode_plots_only_epochs_above_train_score_threshold(
+    tmp_path, history_panel, monkeypatch, score, created,
+):
+    config = load_config()
+    config = replace(
+        config, strategy=replace(config.strategy, lookback_sessions=2, number_stocks=2),
+    )
+    plotted = []
+    monkeypatch.setattr(full_history, "_plot", lambda *args, **kwargs: plotted.append(args[0]))
+    monkeypatch.setattr(full_history, "_train_score", lambda _values, _thresholds: score)
+    monkeypatch.setattr(
+        full_history, "_predict_selection",
+        lambda _trainer, _panel, _config, decision_date, fill_date, eligible, **_kwargs:
+        lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date),
+    )
+    result = full_history.report_full_history(
+        history_panel, config, None, tmp_path, "fixture", 3, 7, render_plot="score",
+    )
+    assert result["plot_created"] is created
+    assert result["train_score"] == score
+    assert json.loads((tmp_path / result["data"]).read_text())["train_score"] == score
+    assert plotted == ([tmp_path / result["plot"]] if created else [])
+
+
 def test_summary_table_aligns_columns_for_large_and_unavailable_values():
     report = {
         "traded": {"final_value": 3_301_620_819, "sharpe": 1.363},
@@ -412,12 +446,14 @@ def test_summary_table_aligns_columns_for_large_and_unavailable_values():
         ("devel score", 46, 2, report),
         ("cali score", 46, 9, missing),
         ("beat_BH2", 46, 100, report),
+        ("train_score", 46, 7, {**report, "train_score": 4 / 7}),
     ))
     assert lines == [
-        "which best   seed  epoch   final traded  sharpe   final BH  sharpe      beat_BH  beat_BH2",
-        "devel score    46      2  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%",
-        "cali score     46      9    425,559,831       -  3,305,761   0.862  unavailable    66.67%",
-        "beat_BH2       46    100  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%",
+        "which best   seed  epoch   final traded  sharpe   final BH  sharpe      beat_BH  beat_BH2  train_score",
+        "devel score    46      2  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%            -",
+        "cali score     46      9    425,559,831       -  3,305,761   0.862  unavailable    66.67%            -",
+        "beat_BH2       46    100  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%            -",
+        "train_score    46      7  3,301,620,819   1.363  3,305,761   0.862        42.9%    66.67%        0.571",
     ]
 
 
@@ -463,10 +499,12 @@ def test_combined_report_keeps_both_histories_and_one_benchmark(
         plotted[0][1]["best_beat_bh"], result["beat_BH2_comparison"]["traded_values"]
     )
     np.testing.assert_array_equal(plotted[0][0][3], data["bh_values"])
+    scored, dev_scored = ({**item, "train_score": 0.0} for item in (data, dev_data))
     assert plotted[0][1]["summary"] == full_history.format_full_history_summary_table((
-        ("devel score", 0, epoch, data if same_epoch else dev_data),
-        ("cali score", 0, 2, data),
-        ("beat_BH2", 0, best_epoch, data if same_epoch else dev_data),
+        ("devel score", 0, epoch, scored if same_epoch else dev_scored),
+        ("cali score", 0, 2, scored),
+        ("beat_BH2", 0, best_epoch, scored if same_epoch else dev_scored),
+        ("train_score", 0, best_epoch, scored if same_epoch else dev_scored),
     ))
 
 
@@ -501,8 +539,8 @@ def test_other_epoch_histories_are_thin_unlabeled_and_checked(tmp_path, monkeypa
             "beat_BH_pct": (
                 75.0 if best_other and name == "other" else 50.0 if name == "other2" else 57.1
             ),
-            "traded_values": [100.0, 110.0 + epoch],
-            "traded": {"final_value": 110.0 + epoch, "sharpe": 1.0},
+            "traded_values": [100.0, 110.0 + epoch if name != "other2" else 105.0],
+            "traded": {"final_value": 110.0 + epoch if name != "other2" else 105.0, "sharpe": 1.0},
         }
         (tmp_path / f"{name}.json").write_text(json.dumps(report_data))
     reports = [
@@ -527,13 +565,17 @@ def test_other_epoch_histories_are_thin_unlabeled_and_checked(tmp_path, monkeypa
     selected_lines = lines[1:]
     assert [line["label"] for line in selected_lines] == [
         "BH", "Best calibration (epoch 1)", "Best development (epoch 2)",
-        "Best beat_BH2 (epoch 3)",
+        "Best beat_BH2 (epoch 3)", "Best train_score (epoch 3, 0.000)",
     ]
-    assert selected_lines[-1]["color"] == "green"
-    assert selected_lines[-1]["linewidth"] == 2
+    assert selected_lines[-2]["color"] == "green"
+    assert selected_lines[-2]["linewidth"] == 2
+    assert selected_lines[-1]["color"] == "red"
+    assert selected_lines[-1]["linewidth"] > 2
     comparison = json.loads((tmp_path / "cal.json").read_text())["beat_BH2_comparison"]
     assert comparison["epoch"] == 3
     assert comparison["traded_values"] == [100.0, 113.0]
+    train = json.loads((tmp_path / "cal.json").read_text())["best_train_score_comparison"]
+    assert train["epoch"] == 3 and train["source_data"] == "other.json"
     (tmp_path / "other.json").write_text(json.dumps({**data, "bh_values": [100, 106]}))
     with pytest.raises(MarketDataError, match="BH values"):
         full_history.combine_full_history_reports(
@@ -571,7 +613,8 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
         fields = reader.fieldnames
     config_fields = [
         "lookback_sessions", "horizon_sessions", "threshold_percent",
-        "minimum_selection_probability", "number_stocks", "train_start_year",
+        "minimum_selection_probability", "number_stocks",
+        "withheld_stock_fraction", "fixed_withheld_symbols_path", "train_start_year",
         "train_end_year", "val_start_year", "val_end_year",
         "adaptive_threshold_enabled", "adaptive_threshold_increase",
         "adaptive_threshold_decrease", "adaptive_threshold_patience",
@@ -580,7 +623,7 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert fields == [
         "datetime_local", "run_id", "json_file", "backtest_plot_path", *config_fields,
         "seed", "epoch", "best_calibration", "best_development", "final_value",
-        "bh_final_value", "beat_bh_percent", "beat_BH_pct",
+        "bh_final_value", "beat_bh_percent", "beat_BH_pct", "train_score",
         *(
             f"{portfolio}_{metric}_{years}y"
             for portfolio in ("model", "bh") for years in full_history.REPORT_YEARS
@@ -593,7 +636,11 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert row["backtest_plot_path"] == str((run_dir / "epoch.png").resolve())
     for name in config_fields:
         source = config.strategy if hasattr(config.strategy, name) else config.training
-        assert row[name] == str(getattr(source, name))
+        expected = getattr(source, name)
+        assert row[name] == ("" if expected is None else str(expected))
+    assert float(row["train_score"]) == full_history._train_score(
+        np.asarray(model), config.artifacts.score_threshold_sharpe_gain_dd,
+    )
     assert row["datetime_local"] and row["epoch"] == "1"
     assert datetime.strptime(row["datetime_local"], "%Y-%m-%d_%H-%M")
     assert row["best_calibration"] == "True" and row["best_development"] == "False"
@@ -647,6 +694,7 @@ def test_epoch_csv_prefixes_seed_for_fixed_withholding(tmp_path) -> None:
     with (tmp_path / "full-history-epochs.csv").open(newline="") as stream:
         row = next(csv.DictReader(stream))
     assert row["seed"] == "w_23"
+    assert row["fixed_withheld_symbols_path"] == str(fixed)
 
 
 def test_epoch_csv_migrates_legacy_rows_and_links_combined_plot(tmp_path):
@@ -682,6 +730,7 @@ def test_epoch_csv_migrates_legacy_rows_and_links_combined_plot(tmp_path):
         old, new = list(csv.DictReader(stream))
     assert old["run_id"] == "old" and old["lookback_sessions"] == ""
     assert old["final_value"] == "110.0"
+    assert old["train_score"] == "0.0"
     assert new["backtest_plot_path"] == ""
     combined = run_dir / "combined.png"
     full_history.write_full_history_csv(
@@ -710,7 +759,10 @@ def test_epoch_csv_migrates_rows_without_validation_years(tmp_path):
         old_row = next(reader)
         previous_fields = [
             field for field in reader.fieldnames
-            if field not in ("val_start_year", "val_end_year")
+            if field not in (
+                "val_start_year", "val_end_year", "withheld_stock_fraction",
+                "fixed_withheld_symbols_path", "train_score",
+            )
         ]
     with path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=previous_fields, extrasaction="ignore")
@@ -902,12 +954,16 @@ def test_combined_plot_is_only_png_and_contains_both_summaries(
     assert (tmp_path / cal["plot"]).read_bytes().startswith(b"\x89PNG")
     summary = next(item for item in texts if item[2].startswith("full-history exploratory:"))
     summary_lines = summary[2].splitlines()
-    assert summary_lines[:5] == [
+    train_epoch = json.loads((tmp_path / cal["data"]).read_text())[
+        "best_train_score_comparison"
+    ]["epoch"]
+    assert summary_lines[:6] == [
         "full-history exploratory:",
         *full_history.format_full_history_summary_table((
             ("devel score", 0, 39 if same_epoch else 69, dev),
             ("cali score", 0, 39, cal),
             ("beat_BH2", 0, 39, cal),
+            ("train_score", 0, train_epoch, cal if train_epoch == 39 else dev),
         )),
     ]
     (

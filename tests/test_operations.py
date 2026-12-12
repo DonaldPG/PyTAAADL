@@ -183,28 +183,61 @@ def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
 def test_backtest_plot_config_defaults_round_trips_and_is_strict(tmp_path):
     config = _config(tmp_path)
     assert config.artifacts.seed_backtest_plot is True
-    assert config.artifacts.epoch_backtest_plots is False
+    assert config.artifacts.epoch_backtest_plots == "score"
     source = tmp_path / "plot.toml"
     source.write_text("[artifacts]\nseed_backtest_plot = false\nepoch_backtest_plots = true\n")
     enabled = load_config(source)
     assert enabled.artifacts.seed_backtest_plot is False
     assert enabled.artifacts.epoch_backtest_plots is True
     assert load_config(source, overrides=["artifacts.epoch_backtest_plots=false"]).artifacts.epoch_backtest_plots is False
+    assert load_config(source, overrides=["artifacts.epoch_backtest_plots=score"]).artifacts.epoch_backtest_plots == "score"
     destination = tmp_path / "round-trip.toml"
     write_config_toml(enabled, destination)
     assert load_config(destination).artifacts == enabled.artifacts
+    scored = replace(enabled, artifacts=replace(enabled.artifacts, epoch_backtest_plots="score"))
+    write_config_toml(scored, destination)
+    assert load_config(destination).artifacts == scored.artifacts
     payload = config_dict(enabled)
     assert config_from_dict(payload).artifacts.epoch_backtest_plots is True
     assert config_from_dict(payload).artifacts.seed_backtest_plot is False
     payload["artifacts"].pop("epoch_backtest_plots")
     payload["artifacts"].pop("seed_backtest_plot")
-    assert config_from_dict(payload).artifacts.epoch_backtest_plots is False
+    assert config_from_dict(payload).artifacts.epoch_backtest_plots == "score"
     assert config_from_dict(payload).artifacts.seed_backtest_plot is True
     for key in ("seed_backtest_plot", "epoch_backtest_plots"):
         for value in ('"true"', "1", "0.0"):
             source.write_text(f"[artifacts]\n{key} = {value}\n")
             with pytest.raises(ConfigError, match="must be boolean"):
                 load_config(source)
+
+
+def test_train_score_config_round_trips_and_validates(tmp_path):
+    source = tmp_path / "score.toml"
+    source.write_text(
+        "[artifacts]\nscore_threshold_sharpe_gain_dd = [1.7, 0.4, -0.08]\n"
+        "score_min_train_score = 0.6\n"
+    )
+    config = load_config(source)
+    assert config.artifacts.score_threshold_sharpe_gain_dd == (1.7, 0.4, -0.08)
+    assert config.artifacts.score_min_train_score == 0.6
+    destination = tmp_path / "round-trip.toml"
+    write_config_toml(config, destination)
+    assert load_config(destination).artifacts == config.artifacts
+    payload = config_dict(config)
+    assert config_from_dict(payload).artifacts == config.artifacts
+    payload["artifacts"].pop("score_threshold_sharpe_gain_dd")
+    payload["artifacts"].pop("score_min_train_score")
+    defaults = config_from_dict(payload).artifacts
+    assert defaults.score_threshold_sharpe_gain_dd == (1.65, 0.5, -0.0725)
+    assert defaults.score_min_train_score == 0.5
+    for text in (
+        "score_threshold_sharpe_gain_dd = [1.65, 0.5]",
+        'score_threshold_sharpe_gain_dd = [1.65, "0.5", -0.07]',
+        "score_min_train_score = 1.5",
+    ):
+        source.write_text(f"[artifacts]\n{text}\n")
+        with pytest.raises(ConfigError):
+            load_config(source)
 
 
 def test_cli_help_lists_operational_commands() -> None:
@@ -886,7 +919,7 @@ def test_calibration_sortino_score_compresses_risk_but_sharpe_is_unchanged() -> 
 @pytest.mark.parametrize("mode", [
     "normal", "resume", "legacy", "missing_epoch", "undefined_calibration",
     "mixed_calibration", "mixed_resume", "undefined_development", "unavailable_report",
-    "epoch_plots", "both_plots", "no_plots",
+    "epoch_plots", "both_plots", "score_plots", "no_plots",
 ])
 def test_training_saves_every_epoch_and_selects_calibration_and_development_highs(
     tmp_path, synthetic_panel, monkeypatch, capsys, risk_metric, mode
@@ -897,7 +930,10 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         artifacts=replace(
             config.artifacts,
             seed_backtest_plot=mode not in {"epoch_plots", "no_plots"},
-            epoch_backtest_plots=mode in {"epoch_plots", "both_plots"},
+            epoch_backtest_plots=(
+                "score" if mode == "score_plots"
+                else mode in {"epoch_plots", "both_plots"}
+            ),
         ),
         training=replace(
             config.training, device="cpu",
@@ -960,7 +996,9 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
         _panel, _config, trainer, run_dir, _run_id, seed, epoch, *,
         prepared_inputs, render_plot, target_threshold_percent, split_overlay,
     ):
-        assert render_plot == (mode in {"epoch_plots", "both_plots"})
+        assert render_plot == (
+            "score" if mode == "score_plots" else mode in {"epoch_plots", "both_plots"}
+        )
         assert split_overlay[0] == synthetic_panel.dates
         np.testing.assert_array_equal(split_overlay[1][0], mask)
         assert isinstance(target_threshold_percent, float)
@@ -982,6 +1020,8 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
             "bh": {"final_value": 3240255.93, "sharpe": 0.858},
             "beat_bh_percent": 50.0,
             "beat_BH_pct": 75.0 if epoch in (4, 5) else 50.0,
+            "train_score": 0.6 if epoch == 5 else 0.1,
+            "plot_created": render_plot is True or (render_plot == "score" and epoch == 5),
         }
 
     monkeypatch.setattr(full_history, "report_full_history", report)
@@ -1217,9 +1257,14 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     if mode != "epoch_plots" and mode != "both_plots":
         expected_csv_reports.append((0, [f"{epoch}.json" for epoch in expected_epochs], 3, 6))
     assert csv_reports == expected_csv_reports
+    # Score mode keeps calibration, development, beat_BH2, best-score, and latest epochs.
+    retained = [3, 5, 6] if mode == "score_plots" else expected_epochs
     assert sorted(path.name for path in (run_dir / "checkpoints").glob("*.pt")) == [
-        f"seed-0-epoch-{epoch:05d}.pt" for epoch in expected_epochs
+        f"seed-0-epoch-{epoch:05d}.pt" for epoch in retained
     ]
+    assert [item["epoch"] for item in manifest["checkpoints"] if item.get("pruned")] == (
+        [1, 2, 4] if mode == "score_plots" else []
+    )
     stdout = capsys.readouterr().out
     progress_total = len(expected_epochs) + 1
     assert (
@@ -1234,12 +1279,13 @@ def test_training_saves_every_epoch_and_selects_calibration_and_development_high
     rows = [line for line in stdout.splitlines() if line.strip().startswith("0  ")]
     assert len(rows) == 6
     assert rows[2].split()[6] == "100"
-    summary = stdout.split("full-history exploratory:\n", 1)[1].splitlines()[:4]
+    summary = stdout.split("full-history exploratory:\n", 1)[1].splitlines()[:5]
     assert [line.split() for line in summary] == [
-        ["which", "best", "seed", "epoch", "final", "traded", "sharpe", "final", "BH", "sharpe", "beat_BH", "beat_BH2"],
-        ["devel", "score", "0", "6", "1,827,885,657", "1.238", "3,240,255", "0.858", "50.0%", "50.00%"],
-        ["cali", "score", "0", "3", "1,827,885,654", "1.238", "3,240,255", "0.858", "50.0%", "50.00%"],
-        ["beat_BH2", "0", "5", "1,827,885,656", "1.238", "3,240,255", "0.858", "50.0%", "75.00%"],
+        ["which", "best", "seed", "epoch", "final", "traded", "sharpe", "final", "BH", "sharpe", "beat_BH", "beat_BH2", "train_score"],
+        ["devel", "score", "0", "6", "1,827,885,657", "1.238", "3,240,255", "0.858", "50.0%", "50.00%", "0.100"],
+        ["cali", "score", "0", "3", "1,827,885,654", "1.238", "3,240,255", "0.858", "50.0%", "50.00%", "0.100"],
+        ["beat_BH2", "0", "5", "1,827,885,656", "1.238", "3,240,255", "0.858", "50.0%", "75.00%", "0.600"],
+        ["train_score", "0", "5", "1,827,885,656", "1.238", "3,240,255", "0.858", "50.0%", "75.00%", "0.600"],
     ]
 
 

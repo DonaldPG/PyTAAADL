@@ -379,6 +379,25 @@ def _beat_bh_period_percent(traded: np.ndarray, bh: np.ndarray) -> float:
     return 100.0 * points / (3 * len(REPORT_YEARS))
 
 
+def _train_score(traded: np.ndarray, thresholds: Sequence[float]) -> float:
+    """Return the fraction of model Sharpe, gain, and drawdown periods above thresholds."""
+    points = sum(
+        value is not None and value > threshold
+        for years in REPORT_YEARS
+        for value, threshold in zip(
+            _period_metrics(traded, years), thresholds, strict=True,
+        )
+    )
+    return points / (3 * len(REPORT_YEARS))
+
+
+def _best_train_score_key(
+    epoch: int, data: Mapping[str, Any], thresholds: Sequence[float],
+) -> tuple[float, float, int]:
+    values = np.asarray(data["traded_values"], dtype=float)
+    return _train_score(values, thresholds), float(values[-1]), -epoch
+
+
 def _best_beat_bh_key(epoch: int, report: Mapping[str, Any]) -> tuple[float, float, int]:
     return float(report["beat_BH_pct"]), float(report["traded"]["final_value"]), -epoch
 
@@ -448,21 +467,24 @@ def _full_history_summary_values(
     bh_sharpe = "-" if bh["sharpe"] is None else f"{bh['sharpe']:.3f}"
     score = report["beat_bh_percent"]
     beat_bh = f"{score:.1f}%" if score is not None else "unavailable"
+    train_score = report.get("train_score")
     return (
         label, str(seed), str(epoch), f"{int(float(traded['final_value'])):,}",
         traded_sharpe, f"{int(float(bh['final_value'])):,}", bh_sharpe,
         beat_bh, f"{float(report['beat_BH_pct']):.2f}%",
+        "-" if train_score is None else f"{float(train_score):.3f}",
     )
 
 
 def format_full_history_summary(label: str, seed: int, epoch: int, report: Mapping[str, Any]) -> str:
-    _, seed_value, epoch_value, traded, traded_sharpe, bh, bh_sharpe, beat_bh, beat_bh2 = (
-        _full_history_summary_values(label, seed, epoch, report)
-    )
+    (
+        _, seed_value, epoch_value, traded, traded_sharpe, bh, bh_sharpe,
+        beat_bh, beat_bh2, train_score,
+    ) = _full_history_summary_values(label, seed, epoch, report)
     return (
         f"{label}: seed={seed_value} epoch={epoch_value} "
         f"traded={traded} sharpe={traded_sharpe} BH={bh} sharpe={bh_sharpe} "
-        f"beat_BH={beat_bh} beat_BH2={beat_bh2}"
+        f"beat_BH={beat_bh} beat_BH2={beat_bh2} train_score={train_score}"
     )
 
 
@@ -471,7 +493,7 @@ def format_full_history_summary_table(
 ) -> list[str]:
     header = (
         "which best", "seed", "epoch", "final traded", "sharpe", "final BH",
-        "sharpe", "beat_BH", "beat_BH2",
+        "sharpe", "beat_BH", "beat_BH2", "train_score",
     )
     rows = [header, *(_full_history_summary_values(*scenario) for scenario in scenarios)]
     widths = [max(len(row[index]) for row in rows) for index in range(len(header))]
@@ -565,6 +587,9 @@ def _plot(
     config: ExperimentConfig, run_id: str, seed: int, epoch: int, score: float | None,
     *, development: np.ndarray | None = None, development_epoch: int | None = None,
     best_beat_bh: np.ndarray | None = None, best_beat_bh_epoch: int | None = None,
+    best_train_score: np.ndarray | None = None,
+    best_train_score_epoch: int | None = None,
+    best_train_score_value: float | None = None,
     summary: Sequence[str] | None = None, other_histories: Sequence[np.ndarray] = (),
     probability_history: Sequence[tuple[date, Mapping[str, float]]] = (),
     target_horizon_sessions: int | None = None,
@@ -609,6 +634,15 @@ def _plot(
             plot_dates, best_beat_bh * scale, color="green", linestyle=":",
             linewidth=2,
             label=f"Best beat_BH2 (epoch {best_beat_bh_epoch})",
+        )
+    if best_train_score is not None:
+        ax.plot(
+            plot_dates, best_train_score * scale, color="red", linestyle="-.",
+            linewidth=2.5, zorder=5,
+            label=(
+                f"Best train_score (epoch {best_train_score_epoch}, "
+                f"{best_train_score_value:.3f})"
+            ),
         )
     ax.set_yscale("log")
     ax.set_ylim(7000, 1e10)
@@ -656,6 +690,8 @@ def _plot(
         plotted.append(development * scale)
     if best_beat_bh is not None:
         plotted.append(best_beat_bh * scale)
+    if best_train_score is not None:
+        plotted.append(best_train_score * scale)
     if min(values.min() for values in plotted) < 7000 or max(values.max() for values in plotted) > 1e10:
         ax.text(0.99, 0.02, "Values outside fixed axis are clipped",
                 transform=ax.transAxes, ha="right", fontsize=8)
@@ -871,10 +907,16 @@ def combine_full_history_reports(
     best_epoch, best_data, best_report = max(
         candidates, key=lambda item: _best_beat_bh_key(item[0], item[1])
     )
+    thresholds = config.artifacts.score_threshold_sharpe_gain_dd
+    train_epoch, train_data, train_report = max(
+        candidates, key=lambda item: _best_train_score_key(item[0], item[1], thresholds)
+    )
+    train_values = np.asarray(train_data["traded_values"], dtype=float)
+    best_train_score = _train_score(train_values, thresholds)
     other_histories = [
         np.asarray(data["traded_values"], dtype=float)
         for epoch, data, _ in candidates
-        if epoch not in {calibration_epoch, development_epoch, best_epoch}
+        if epoch not in {calibration_epoch, development_epoch, best_epoch, train_epoch}
     ]
     if render_plot:
         _plot(
@@ -885,10 +927,25 @@ def combine_full_history_reports(
             development_epoch=development_epoch,
             best_beat_bh=np.asarray(best_data["traded_values"], dtype=float),
             best_beat_bh_epoch=best_epoch,
-            summary=format_full_history_summary_table((
-                ("devel score", seed, development_epoch, development_data),
-                ("cali score", seed, calibration_epoch, calibration_data),
-                ("beat_BH2", seed, best_epoch, best_data),
+            best_train_score=train_values,
+            best_train_score_epoch=train_epoch,
+            best_train_score_value=best_train_score,
+            summary=format_full_history_summary_table(tuple(
+                (
+                    label, seed, epoch,
+                    {
+                        **data,
+                        "train_score": _train_score(
+                            np.asarray(data["traded_values"], dtype=float), thresholds,
+                        ),
+                    },
+                )
+                for label, epoch, data in (
+                    ("devel score", development_epoch, development_data),
+                    ("cali score", calibration_epoch, calibration_data),
+                    ("beat_BH2", best_epoch, best_data),
+                    ("train_score", train_epoch, train_data),
+                )
             )),
             other_histories=other_histories,
             probability_history=[
@@ -924,7 +981,29 @@ def combine_full_history_reports(
         "traded_values": best_data["traded_values"],
         "source_data": best_report["data"],
     }
+    calibration_data["best_train_score_comparison"] = {
+        "epoch": train_epoch,
+        "train_score": best_train_score,
+        "traded_values": train_data["traded_values"],
+        "source_data": train_report["data"],
+    }
     atomic_write_json(calibration_path, calibration_data)
+
+
+def _csv_train_score(row: Mapping[str, str], thresholds: Sequence[float]) -> float:
+    points = 0
+    for years in REPORT_YEARS:
+        for metric, threshold in zip(
+            ("sharpe", "annualized_gain", "average_drawdown"),
+            thresholds,
+            strict=True,
+        ):
+            try:
+                value = float(row.get(f"model_{metric}_{years}y") or "nan")
+            except ValueError:
+                continue
+            points += value > threshold
+    return points / (3 * len(REPORT_YEARS))
 
 
 def write_full_history_csv(
@@ -939,7 +1018,8 @@ def write_full_history_csv(
     )
     config_fields = (
         "lookback_sessions", "horizon_sessions", "threshold_percent",
-        "minimum_selection_probability", "number_stocks", "train_start_year",
+        "minimum_selection_probability", "number_stocks",
+        "withheld_stock_fraction", "fixed_withheld_symbols_path", "train_start_year",
         "train_end_year", "val_start_year", "val_end_year",
         "adaptive_threshold_enabled", "adaptive_threshold_increase",
         "adaptive_threshold_decrease", "adaptive_threshold_patience",
@@ -949,15 +1029,18 @@ def write_full_history_csv(
         "datetime_local", "run_id", "json_file", "backtest_plot_path", *config_fields,
         "seed", "epoch", "best_calibration",
         "best_development", "final_value", "bh_final_value", "beat_bh_percent",
-        "beat_BH_pct",
+        "beat_BH_pct", "train_score",
     ]
     fields.extend(
         f"{portfolio}_{metric}_{years}y"
         for portfolio in ("model", "bh") for years in REPORT_YEARS
         for metric in ("sharpe", "annualized_gain", "average_drawdown")
     )
+    added_fields = ("withheld_stock_fraction", "fixed_withheld_symbols_path", "train_score")
+    pre_train_score_fields = [field for field in fields if field not in added_fields]
     previous_fields = [
-        field for field in fields if field not in ("val_start_year", "val_end_year")
+        field for field in pre_train_score_fields
+        if field not in ("val_start_year", "val_end_year")
     ]
     legacy_fields = [
         "datetime_local", "run_id", "json_file", "seed", "epoch", "best_calibration",
@@ -977,7 +1060,9 @@ def write_full_history_csv(
     if path.exists():
         with path.open(newline="", encoding="utf-8") as stream:
             reader = csv.DictReader(stream)
-            if reader.fieldnames not in (fields, previous_fields, legacy_fields):
+            if reader.fieldnames not in (
+                fields, pre_train_score_fields, previous_fields, legacy_fields,
+            ):
                 raise MarketDataError("full-history CSV schema does not match")
             existing = [
                 row for row in reader
@@ -987,14 +1072,28 @@ def write_full_history_csv(
                     and int(row["epoch"]) in epoch_rows
                 )
             ]
+            if reader.fieldnames != fields:
+                for row in existing:
+                    row["train_score"] = _csv_train_score(
+                        row, config.artifacts.score_threshold_sharpe_gain_dd,
+                    )
+    fixed_path = config.training.fixed_withheld_symbols_path
+    if fixed_path is None:
+        fixed_path_label = ""
+    else:
+        try:
+            fixed_path_label = fixed_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            fixed_path_label = str(fixed_path)
     rows = []
     for epoch, (report, data) in epoch_rows.items():
+        plot_created = report.get("plot_created", config.artifacts.epoch_backtest_plots is True)
         row: dict[str, Any] = {
             "datetime_local": local_timestamp(),
             "run_id": run_id, "json_file": report["data"],
             "backtest_plot_path": (
                 str((run_dir / report["plot"]).resolve())
-                if config.artifacts.epoch_backtest_plots
+                if plot_created
                 else str(combined_plot.resolve()) if combined_plot is not None else ""
             ),
             "seed": seed_label, "epoch": epoch, "best_calibration": epoch == calibration_epoch,
@@ -1006,6 +1105,7 @@ def write_full_history_csv(
             name: getattr(config.strategy if hasattr(config.strategy, name) else config.training, name)
             for name in config_fields
         })
+        row["fixed_withheld_symbols_path"] = fixed_path_label
         period_metrics = {}
         for years in REPORT_YEARS:
             for portfolio, key in (("model", "traded_values"), ("bh", "bh_values")):
@@ -1018,6 +1118,10 @@ def write_full_history_csv(
                 ):
                     row[f"{portfolio}_{metric}_{years}y"] = value
         row["beat_BH_pct"] = data["beat_BH_pct"]
+        row["train_score"] = _train_score(
+            np.asarray(data["traded_values"], dtype=float),
+            config.artifacts.score_threshold_sharpe_gain_dd,
+        )
         rows.append(row)
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields)
@@ -1029,7 +1133,7 @@ def write_full_history_csv(
 def report_full_history(
     panel: MarketPanel, config: ExperimentConfig, trainer: ReinforceTrainer,
     run_dir: Path, run_id: str, seed: int, epoch: int,
-    *, prepared_inputs: _FullHistoryInputs | None = None, render_plot: bool = True,
+    *, prepared_inputs: _FullHistoryInputs | None = None, render_plot: bool | str = True,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
@@ -1197,6 +1301,11 @@ def report_full_history(
         month["comparison"] = {"traded": t, "bh": b, "points": points}
     score = 100.0 * total_points / (3 * compared) if compared else None
     beat_bh_period_percent = _beat_bh_period_percent(traded_array, bh_array)
+    train_score = _train_score(traded_array, config.artifacts.score_threshold_sharpe_gain_dd)
+    plot_created = (
+        train_score > config.artifacts.score_min_train_score
+        if render_plot == "score" else render_plot is True
+    )
     result = {
         "status": "completed", "exploratory_full_history": True,
         "seed": seed, "selected_epoch": epoch,
@@ -1206,13 +1315,14 @@ def report_full_history(
         "bh": {**_risk_metrics(bh_array), "final_value": float(bh_array[-1])},
         "beat_bh_points": total_points, "beat_bh_months": compared,
         "beat_bh_percent": score, "beat_BH_pct": beat_bh_period_percent,
+        "train_score": train_score,
         "months": months,
         "target_horizon_sessions": config.strategy.horizon_sessions,
         "target_threshold_percent": target_threshold_percent,
         "price_preprocessing": preprocessing, "price_fallbacks": list(fallback_events.values()),
     }
     stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
-    if render_plot:
+    if plot_created:
         _plot(
             run_dir / f"{stem}.png", dates, traded_array, bh_array,
             config, run_id, seed, epoch, score,
@@ -1239,5 +1349,6 @@ def report_full_history(
     return {
         "status": "completed", "plot": f"{stem}.png", "data": f"{stem}.json",
         "traded": result["traded"], "bh": result["bh"], "beat_bh_percent": score,
-        "beat_BH_pct": beat_bh_period_percent,
+        "beat_BH_pct": beat_bh_period_percent, "train_score": train_score,
+        "plot_created": plot_created,
     }

@@ -82,7 +82,9 @@ class ArtifactsConfig:
     root: Path
     holdout_approved: bool = False
     seed_backtest_plot: bool = True
-    epoch_backtest_plots: bool = False
+    epoch_backtest_plots: bool | str = "score"
+    score_threshold_sharpe_gain_dd: tuple[float, float, float] = (1.65, 0.5, -0.0725)
+    score_min_train_score: float = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +116,9 @@ DEFAULTS = {
         "root": "../pyTAAA_runs/rl-mode",
         "holdout_approved": False,
         "seed_backtest_plot": True,
-        "epoch_backtest_plots": False,
+        "epoch_backtest_plots": "score",
+        "score_threshold_sharpe_gain_dd": (1.65, 0.5, -0.0725),
+        "score_min_train_score": 0.5,
     },
 }
 
@@ -150,11 +154,22 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         if any(isinstance(item, bool) or not isinstance(item, int) for item in value):
             raise ConfigError("training.seeds must contain only integers")
         return tuple(value)
+    if name == "score_threshold_sharpe_gain_dd":
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ConfigError(f"{section}.{name} must be a list of three numbers")
+        if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in value):
+            raise ConfigError(f"{section}.{name} must contain only numbers")
+        if not all(isfinite(item) for item in value):
+            raise ConfigError(f"{section}.{name} must contain finite numbers")
+        return tuple(float(item) for item in value)
+    if name == "epoch_backtest_plots":
+        if not isinstance(value, bool) and value != "score":
+            raise ConfigError(f"{section}.{name} must be boolean or 'score'")
+        return value
     if name in {
         "fractional_shares",
         "holdout_approved",
         "seed_backtest_plot",
-        "epoch_backtest_plots",
         "deterministic",
         "adaptive_threshold_enabled",
         "preprocess_backtest_prices",
@@ -297,6 +312,8 @@ def validate_config(config: ExperimentConfig) -> None:
     ):
         if value < 1:
             raise ConfigError(f"{name} must be positive")
+    if not 0.0 <= config.artifacts.score_min_train_score <= 1.0:
+        raise ConfigError("score_min_train_score must be in [0, 1]")
     if not 0.0 <= strategy.minimum_selection_probability <= 1.0:
         raise ConfigError("minimum_selection_probability must be in [0, 1]")
     if strategy.maximum_repeated_sessions_per_month < 0:
@@ -394,6 +411,9 @@ def config_dict(config: ExperimentConfig) -> dict[str, Any]:
         result[section_name] = values
     if isinstance(result["training"].get("seeds"), tuple):
         result["training"]["seeds"] = list(result["training"]["seeds"])
+    result["artifacts"]["score_threshold_sharpe_gain_dd"] = list(
+        result["artifacts"]["score_threshold_sharpe_gain_dd"]
+    )
     return result
 
 
