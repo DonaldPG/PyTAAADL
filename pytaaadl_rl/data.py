@@ -351,17 +351,17 @@ def panel_with_price_mode(panel: MarketPanel, price_mode: str) -> MarketPanel:
                 transformed[session_index, column] = 100.0
             else:
                 raw_factor = raw / previous_raw
-                inverse_factor = 2.0 - raw_factor
+                inverse_factor = 1.0 / raw_factor
                 if not np.isfinite(inverse_factor) or inverse_factor <= 0:
                     raise MarketDataError(
-                        "inverse daily return is not positive for "
+                        "reciprocal daily return factor is not positive for "
                         f"{symbol} on {panel.dates[session_index]} "
                         f"(raw daily return={raw_factor - 1.0})"
                     )
                 value = previous_transformed * inverse_factor
                 if not np.isfinite(value) or value <= 0:
                     raise MarketDataError(
-                        "inverse daily return series is not finite and positive for "
+                        "reciprocal daily return series is not finite and positive for "
                         f"{symbol} on {panel.dates[session_index]}"
                     )
                 transformed[session_index, column] = value

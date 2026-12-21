@@ -21,9 +21,12 @@ implemented behavior; place historical reasoning and unimplemented proposals in
   logits use symbol order.
 - `strategy.price_mode` defaults to `raw`. The experimental
   `inverse_daily_returns` mode constructs a synthetic positive price path in
-  which every session's simple return is the sign-reversed raw adjusted-close
-  return. The same path drives features, labels, pseudo-prices, fills, portfolio
-  marks, rewards, baselines, and reports.
+  which every session's price factor is the reciprocal of the raw adjusted-close
+  factor: `proxy_t / proxy_(t-1) = raw_(t-1) / raw_t`. This preserves a
+  positive path for raw gains above 100%; a raw +1.2% session maps to
+  approximately -1.186% rather than exactly -1.2%. The same path drives
+  features, labels, pseudo-prices, fills, portfolio marks, rewards, baselines,
+  and reports.
 - Training is multi-seed and saves every epoch. The best calibration checkpoint
   is the default inference checkpoint; a separate best development checkpoint
   is retained for comparison.

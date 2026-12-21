@@ -161,7 +161,7 @@ def test_inverse_price_drop_increases_portfolio_value(synthetic_panel) -> None:
 
     assert next_value > state.account_value
     assert realized_reward(state.account_value, next_value) == pytest.approx(
-        math.log(1.0 - raw_change)
+        -math.log1p(raw_change)
     )
 
 

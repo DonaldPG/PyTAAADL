@@ -104,12 +104,13 @@ def test_inverse_panel_drives_features_and_horizon_targets(synthetic_panel) -> N
         / synthetic_panel.adjusted_close[decision - 1, column]
         - 1.0
     )
+    proxy_daily = 1.0 / (1.0 + raw_daily) - 1.0
 
     features = build_monthly_decision(
         inverse, decision, 1, eligible_symbols=("AAPL",)
     )
     labels = threshold_labels(
-        inverse, 21, threshold=-raw_daily, symbols=("AAPL",)
+        inverse, 21, threshold=proxy_daily, symbols=("AAPL",)
     )
     sample = next(
         item for item in labels if item.decision_date == inverse.dates[decision]
@@ -120,8 +121,8 @@ def test_inverse_panel_drives_features_and_horizon_targets(synthetic_panel) -> N
         - 1.0
     )
 
-    assert features.feature_tensor[0, 0, 0] == pytest.approx(-raw_daily)
-    assert sample.labels["AAPL"] == float(horizon_gain >= -raw_daily)
+    assert features.feature_tensor[0, 0, 0] == pytest.approx(proxy_daily)
+    assert sample.labels["AAPL"] == float(horizon_gain >= proxy_daily)
 
 
 def test_label_interval_cannot_cross_omission(synthetic_panel) -> None:

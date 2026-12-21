@@ -189,7 +189,7 @@ def test_inverse_price_mode_defaults_round_trips_and_is_strict(tmp_path) -> None
         load_config(source)
 
 
-def test_inverse_price_panel_reverses_daily_returns_and_resets_after_missing() -> None:
+def test_inverse_price_panel_uses_reciprocal_factors_and_resets_after_missing() -> None:
     dates = pd.bdate_range("2024-01-02", periods=4)
     raw = np.asarray(
         [
@@ -211,8 +211,8 @@ def test_inverse_price_panel_reverses_daily_returns_and_resets_after_missing() -
 
     assert transformed.price_mode == "inverse_daily_returns"
     assert transformed.adjusted_close[0].tolist() == [100.0, 100.0]
-    assert transformed.adjusted_close[1, 0] == pytest.approx(98.8)
-    assert transformed.adjusted_close[1, 1] == pytest.approx(102.0)
+    assert transformed.adjusted_close[1, 0] == pytest.approx(100.0 / 1.012)
+    assert transformed.adjusted_close[1, 1] == pytest.approx(100.0 / 0.98)
     assert np.isnan(transformed.adjusted_close[2, 0])
     assert transformed.adjusted_close[3, 0] == 100.0
     raw_returns = raw[1:] / raw[:-1] - 1.0
@@ -224,7 +224,7 @@ def test_inverse_price_panel_reverses_daily_returns_and_resets_after_missing() -
     valid = np.isfinite(raw_returns)
     np.testing.assert_allclose(
         inverse_returns[valid],
-        -raw_returns[valid],
+        1.0 / (1.0 + raw_returns[valid]) - 1.0,
         rtol=1e-12,
         atol=1e-12,
     )
@@ -234,7 +234,7 @@ def test_inverse_price_panel_reverses_daily_returns_and_resets_after_missing() -
     )
 
 
-def test_inverse_price_panel_rejects_nonpositive_proxy_return() -> None:
+def test_inverse_price_panel_supports_raw_gains_above_one_hundred_percent() -> None:
     panel = MarketPanel(
         dates=tuple(pd.bdate_range("2024-01-02", periods=2).date),
         symbols=("A",),
@@ -243,8 +243,8 @@ def test_inverse_price_panel_rejects_nonpositive_proxy_return() -> None:
         data_hash="fixture",
     )
 
-    with pytest.raises(MarketDataError, match="inverse daily return is not positive"):
-        panel_with_price_mode(panel, "inverse_daily_returns")
+    transformed = panel_with_price_mode(panel, "inverse_daily_returns")
+    assert transformed.adjusted_close[:, 0] == pytest.approx([100.0, 50.0])
 
 
 def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
