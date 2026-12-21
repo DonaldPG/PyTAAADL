@@ -44,18 +44,21 @@ def test_auto_device_selection_and_explicit_requests(monkeypatch) -> None:
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
-def test_mps_training_multiple_batches_and_checkpoint() -> None:
+@pytest.mark.parametrize("relative_score_weight", [0.0, 0.7])
+def test_mps_training_multiple_batches_and_checkpoint(relative_score_weight: float) -> None:
     config = TrainingConfig(
         device="mps", seed=7, batch_size=1, number_stocks=2,
         minimum_selection_probability=0.0,
+        relative_score_weight=relative_score_weight,
     )
     trainer = ReinforceTrainer(StockSelectionPolicy(), config)
     decision = TrainingDecision(
-        stock_features=torch.randn(3, 8, 9),
+        stock_features=torch.randn(4, 8, 9),
         global_context=torch.zeros(3),
-        labels=torch.tensor([1.0, 0.0, 1.0]),
-        label_mask=torch.ones(3, dtype=torch.bool),
+        labels=torch.tensor([1.0, 0.0, 1.0, 0.0]),
+        label_mask=torch.tensor([True, False, True, True]),
         reward=0.02,
+        horizon_gains=torch.tensor([0.1, 0.0, -0.1, 0.2]),
     )
     result = trainer.train_episodes(((decision,), (decision,)))
     assert result.loss.device.type == "mps"
@@ -81,6 +84,51 @@ def test_mps_training_multiple_batches_and_checkpoint() -> None:
     restored_next = restored.train_episodes(((decision,),))
     assert original_next.actions[0].ordered_indexes == restored_next.actions[0].ordered_indexes
     torch.testing.assert_close(original_next.loss, restored_next.loss)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+@pytest.mark.parametrize("cutoff", [0.0, 0.3])
+def test_mps_sample_log_probability_and_gradient_match_cpu(cutoff: float) -> None:
+    torch.use_deterministic_algorithms(True)
+    probabilities = torch.tensor([0.7, 0.2, 0.8, 0.4], device="mps", requires_grad=True)
+    action = sample_plackett_luce(
+        probabilities, number_stocks=2, minimum_selection_probability=cutoff,
+        generator=torch.Generator(device="mps").manual_seed(7),
+    )
+    evaluated = plackett_luce_log_probability(probabilities, action.ordered_indexes)
+    sampled_grad = torch.autograd.grad(action.log_probability, probabilities)[0]
+    evaluated_grad = torch.autograd.grad(evaluated, probabilities)[0]
+
+    cpu_probabilities = probabilities.detach().cpu().requires_grad_()
+    expected = plackett_luce_log_probability(cpu_probabilities, action.ordered_indexes)
+    expected_grad = torch.autograd.grad(expected, cpu_probabilities)[0]
+    eligible = cpu_probabilities.detach() > cutoff
+    eligible_indexes = torch.nonzero(eligible).flatten().tolist()
+    eligible_action = tuple(eligible_indexes.index(index) for index in action.ordered_indexes)
+    expected_sample = plackett_luce_log_probability(
+        cpu_probabilities[eligible], eligible_action
+    )
+    expected_sample_grad = torch.autograd.grad(expected_sample, cpu_probabilities)[0]
+    torch.testing.assert_close(evaluated.cpu(), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(action.log_probability.cpu(), expected_sample, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(sampled_grad.cpu(), expected_sample_grad, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(evaluated_grad.cpu(), expected_grad, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_mps_pairwise_ranking_loss_and_gradient_match_cpu() -> None:
+    torch.use_deterministic_algorithms(True)
+    logits = torch.tensor([0.3, -0.5, 0.1, 0.8], requires_grad=True)
+    gains = torch.tensor([0.2, 0.1, 0.2, 0.3])
+    mask = torch.tensor([True, True, True, True])
+    expected = pairwise_ranking_loss(logits, gains, mask)
+    expected.backward()
+
+    mps_logits = logits.detach().to("mps").requires_grad_()
+    actual = pairwise_ranking_loss(mps_logits, gains, mask)
+    actual.backward()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(mps_logits.grad.cpu(), logits.grad, rtol=1e-5, atol=1e-6)
 
 
 def test_normalizer_fits_all_training_observations_only() -> None:

@@ -609,6 +609,7 @@ def _plot(
     target_threshold_percent: float | None = None,
     json_path: Path | None = None,
     beat_bh_period_percent: float | None = None,
+    train_score: float | None = None,
     holdings: tuple[date, Sequence[str]] | None = None,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -674,9 +675,11 @@ def _plot(
         f"{beat_bh_period_percent:.1f}%"
         if beat_bh_period_percent is not None else "unavailable"
     )
+    train_score_label = f" | train_score {train_score:.3f}" if train_score is not None else ""
     ax.set_title(
         f"Exploratory full-history backtest | run {run_id} | seed {seed} | epoch {epoch}"
         f" | beat_BH {score_label} | beat_BH2 {period_score_label}"
+        f"{train_score_label}"
         f" | final ${plot_traded[-1]:,.0f}"
     )
     note = (
@@ -1395,6 +1398,7 @@ def report_full_history(
             target_horizon_sessions=config.strategy.horizon_sessions,
             target_threshold_percent=target_threshold_percent,
             beat_bh_period_percent=beat_bh_period_percent,
+            train_score=train_score,
             holdings=(
                 (
                     date.fromisoformat(months[-1]["fill_date"]),

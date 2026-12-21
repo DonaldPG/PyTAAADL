@@ -189,7 +189,9 @@ def masked_bce(
     if not torch.any(valid):
         return probabilities.sum() * 0.0
     return nn.functional.binary_cross_entropy(
-        probabilities[valid], labels.to(probabilities)[valid], reduction="mean"
+        probabilities.masked_select(valid),
+        labels.to(probabilities).masked_select(valid),
+        reduction="mean",
     )
 
 
@@ -234,11 +236,13 @@ def _pairwise_ranking_components(
     )
     winner_indexes = winner_indexes[~tied]
     loser_indexes = loser_indexes[~tied]
-    winner_indexes = winner_indexes.to(logits.device)
-    loser_indexes = loser_indexes.to(logits.device)
-    margins = logits[winner_indexes] - logits[loser_indexes]
+    # MPS cannot deterministically backpropagate repeated advanced indexes.
+    indexed_logits = logits.cpu() if logits.device.type == "mps" else logits
+    winner_indexes = winner_indexes.to(indexed_logits.device)
+    loser_indexes = loser_indexes.to(indexed_logits.device)
+    margins = indexed_logits[winner_indexes] - indexed_logits[loser_indexes]
     losses = nn.functional.softplus(-margins)
-    return losses.sum(), int(losses.numel())
+    return losses.sum().to(logits.device), int(losses.numel())
 
 
 def pairwise_ranking_loss(
@@ -376,7 +380,9 @@ class ReinforceTrainer:
                 labels = decision.labels.to(self.device, dtype=probabilities.dtype)
                 bce_sums.append(
                     nn.functional.binary_cross_entropy(
-                        probabilities[valid], labels[valid], reduction="sum"
+                        probabilities.masked_select(valid),
+                        labels.masked_select(valid),
+                        reduction="sum",
                     )
                 )
                 valid_label_counts += int(valid.sum().item())
@@ -510,7 +516,9 @@ class ReinforceTrainer:
         active = torch.tensor(action_flags, device=self.device)
         advantages = centered_returns - self.baseline
         if torch.any(active):
-            policy_gradient = -(advantages[active] * flat_log_terms[active]).mean()
+            policy_gradient = -(
+                advantages.masked_select(active) * flat_log_terms.masked_select(active)
+            ).mean()
         else:
             policy_gradient = flat_log_terms.sum() * 0.0
         if valid_label_counts:

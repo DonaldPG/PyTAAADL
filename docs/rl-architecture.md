@@ -13,6 +13,9 @@ implemented behavior; place historical reasoning and unimplemented proposals in
 - Training combines masked threshold-crossing BCE, optional RankNet pairwise
   ordering, cost-aware REINFORCE, and L2 regularization. Plackett-Luce sampling
   explores stocks without replacement.
+- On MPS, pairwise ranking loss runs on the CPU and transfers gradients back
+  to the model to preserve deterministic training. This transfer can affect
+  training speed; PyTorch does not guarantee identical results across versions.
 - The deterministic inference path uses clipped raw logits as the configured
   selection score and ranks qualifying stocks by the unclipped logits. Equal
   logits use symbol order.
