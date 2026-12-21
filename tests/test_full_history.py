@@ -84,10 +84,10 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
         traded, bh, config, "fixture", 0, 1, None,
     )
     assert plotted[0][0] == "BH"
-    assert plotted[0][1] == pytest.approx([10_000, 5_000])
+    assert plotted[0][1] == pytest.approx([1_000_000, 500_000])
     assert plotted[1][0] == "Traded"
-    assert plotted[1][1] == pytest.approx([10_000, 12_000])
-    assert "Values outside fixed axis are clipped" in labels
+    assert plotted[1][1] == pytest.approx([1_000_000, 1_200_000])
+    assert "Values outside fixed axis are clipped" not in labels
     assert any("Retrospective repaired marks (memory only)" in label for label in labels)
     assert traded == pytest.approx([250_000, 300_000])
     assert bh == pytest.approx([250_000, 125_000])
@@ -139,7 +139,7 @@ def test_plot_titles_holdings_and_legends_use_requested_layout(
 
     assert titles == [
         "Exploratory full-history backtest | run 3a1dfd600c956f75 | seed 1 "
-        f"| epoch 89 | beat_BH 42.1% | beat_BH2 57.1% | train_score {score_label} | final $11,000"
+        f"| epoch 89 | beat_BH 42.1% | beat_BH2 57.1% | train_score {score_label} | final $1,100,000"
     ]
     assert legends == ["upper left", "upper left"]
     holdings_text = next(item for item in texts if item[2].startswith("stock holdings"))
@@ -202,7 +202,7 @@ def test_plot_footer_fits_and_png_dimensions_are_constant(tmp_path, monkeypatch)
     assert bbox.height == fig.get_figheight()
     with Image.open(tmp_path / "plot.png") as combined, Image.open(tmp_path / "epoch.png") as epoch:
         assert combined.size == epoch.size == (2400, 1800)
-    assert "$42,236,533" in fig.axes[0].get_title()
+    assert "$4,223,653,290" in fig.axes[0].get_title()
 
 
 def test_plot_adds_translucent_split_overlay_at_bottom(tmp_path, monkeypatch):

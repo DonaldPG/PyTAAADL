@@ -635,7 +635,8 @@ def _plot(
     canvas = FigureCanvasAgg(fig)
     ax = fig.add_axes((0.08, 0.47, 0.84, 0.49))
     plot_dates = np.asarray(dates, dtype="datetime64[D]")
-    scale = 10_000.0 / config.costs.initial_account_value
+    plot_initial_value = 1_000_000.0
+    scale = plot_initial_value / config.costs.initial_account_value
     plot_bh = bh * scale
     plot_traded = traded * scale
     for history in other_histories:
@@ -668,7 +669,7 @@ def _plot(
         )
     ax.set_yscale("log")
     ax.set_ylim(7000, 1e10)
-    ax.set_ylabel("Account value (normalized to $10,000)")
+    ax.set_ylabel("Account value (normalized to $1,000,000)")
     if split_overlay is not None:
         _add_split_overlay(ax, dates, split_overlay)
     else:
