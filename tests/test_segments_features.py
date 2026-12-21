@@ -11,6 +11,7 @@ from pytaaadl_rl.features import (
     monthly_decision_indexes,
     threshold_labels,
 )
+from pytaaadl_rl.data import panel_with_price_mode
 from pytaaadl_rl.splits import PseudoPricePanel, contiguous_segments
 
 
@@ -90,6 +91,37 @@ def test_monthly_indexes_labels_use_exact_next_sessions(synthetic_panel) -> None
         synthetic_panel.adjusted_close[fill, 0]
     ) - 1.0
     assert sample.labels["AAPL"] == float(expected >= 0.0)
+
+
+def test_inverse_panel_drives_features_and_horizon_targets(synthetic_panel) -> None:
+    inverse = panel_with_price_mode(synthetic_panel, "inverse_daily_returns")
+    decision, fill = next(
+        pair for pair in monthly_decision_indexes(inverse) if pair[0] >= 252
+    )
+    column = inverse.symbols.index("AAPL")
+    raw_daily = (
+        synthetic_panel.adjusted_close[decision, column]
+        / synthetic_panel.adjusted_close[decision - 1, column]
+        - 1.0
+    )
+
+    features = build_monthly_decision(
+        inverse, decision, 1, eligible_symbols=("AAPL",)
+    )
+    labels = threshold_labels(
+        inverse, 21, threshold=-raw_daily, symbols=("AAPL",)
+    )
+    sample = next(
+        item for item in labels if item.decision_date == inverse.dates[decision]
+    )
+    horizon_gain = (
+        inverse.adjusted_close[fill + 21, column]
+        / inverse.adjusted_close[fill, column]
+        - 1.0
+    )
+
+    assert features.feature_tensor[0, 0, 0] == pytest.approx(-raw_daily)
+    assert sample.labels["AAPL"] == float(horizon_gain >= -raw_daily)
 
 
 def test_label_interval_cannot_cross_omission(synthetic_panel) -> None:

@@ -35,6 +35,7 @@ from pytaaadl_rl.data import (
     MarketPanel,
     audit_market_panel,
     load_market_panel,
+    panel_with_price_mode,
 )
 from pytaaadl_rl.features import FeatureNormalizer
 from pytaaadl_rl.policy import StockSelectionPolicy
@@ -166,6 +167,84 @@ def test_relative_score_config_defaults_round_trips_and_is_strict(tmp_path) -> N
         source.write_text(f"[training]\nrelative_score_weight = {value}\n")
         with pytest.raises(ConfigError, match="nonnegative|finite|numeric"):
             load_config(source)
+
+
+def test_inverse_price_mode_defaults_round_trips_and_is_strict(tmp_path) -> None:
+    config = _config(tmp_path)
+    assert config.strategy.price_mode == "raw"
+    enabled = replace(
+        config,
+        strategy=replace(config.strategy, price_mode="inverse_daily_returns"),
+    )
+    destination = tmp_path / "inverse.toml"
+    write_config_toml(enabled, destination)
+    assert load_config(destination).strategy.price_mode == "inverse_daily_returns"
+    old_payload = config_dict(enabled)
+    old_payload["strategy"].pop("price_mode")
+    assert config_from_dict(old_payload).strategy.price_mode == "raw"
+
+    source = tmp_path / "invalid.toml"
+    source.write_text('[strategy]\nprice_mode = "short"\n')
+    with pytest.raises(ConfigError, match="price_mode must be"):
+        load_config(source)
+
+
+def test_inverse_price_panel_reverses_daily_returns_and_resets_after_missing() -> None:
+    dates = pd.bdate_range("2024-01-02", periods=4)
+    raw = np.asarray(
+        [
+            [100.0, 50.0],
+            [101.2, 49.0],
+            [np.nan, 49.98],
+            [99.5, 50.98],
+        ]
+    )
+    panel = MarketPanel(
+        dates=tuple(value.date() for value in dates),
+        symbols=("A", "B"),
+        adjusted_close=raw,
+        source_path=__file__,
+        data_hash="fixture",
+    )
+
+    transformed = panel_with_price_mode(panel, "inverse_daily_returns")
+
+    assert transformed.price_mode == "inverse_daily_returns"
+    assert transformed.adjusted_close[0].tolist() == [100.0, 100.0]
+    assert transformed.adjusted_close[1, 0] == pytest.approx(98.8)
+    assert transformed.adjusted_close[1, 1] == pytest.approx(102.0)
+    assert np.isnan(transformed.adjusted_close[2, 0])
+    assert transformed.adjusted_close[3, 0] == 100.0
+    raw_returns = raw[1:] / raw[:-1] - 1.0
+    inverse_returns = (
+        transformed.adjusted_close[1:]
+        / transformed.adjusted_close[:-1]
+        - 1.0
+    )
+    valid = np.isfinite(raw_returns)
+    np.testing.assert_allclose(
+        inverse_returns[valid],
+        -raw_returns[valid],
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    np.testing.assert_array_equal(
+        panel.adjusted_close,
+        raw,
+    )
+
+
+def test_inverse_price_panel_rejects_nonpositive_proxy_return() -> None:
+    panel = MarketPanel(
+        dates=tuple(pd.bdate_range("2024-01-02", periods=2).date),
+        symbols=("A",),
+        adjusted_close=np.asarray([[100.0], [200.0]]),
+        source_path=__file__,
+        data_hash="fixture",
+    )
+
+    with pytest.raises(MarketDataError, match="inverse daily return is not positive"):
+        panel_with_price_mode(panel, "inverse_daily_returns")
 
 
 def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):

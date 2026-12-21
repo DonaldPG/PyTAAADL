@@ -81,6 +81,7 @@ class MarketPanel:
     data_hash: str
     hdf5_key: str = "SP500_Symbols"
     configured_symbols: tuple[str, ...] = ()
+    price_mode: str = "raw"
     _repeat_cache: dict[
         tuple[int, float, date | None, bytes | None], dict[tuple[int, int, str], int]
     ] = field(
@@ -241,6 +242,10 @@ class MarketPanel:
             raise MarketDataError("duplicate configured symbols")
         if not self.hdf5_key:
             raise MarketDataError("HDF5 key cannot be empty")
+        if self.price_mode not in {"raw", "inverse_daily_returns"}:
+            raise MarketDataError(
+                "price_mode must be raw or inverse_daily_returns"
+            )
 
     @classmethod
     def from_hdf5(
@@ -312,9 +317,67 @@ def load_market_panel(
     *,
     key: str = "SP500_Symbols",
     symbols_path: str | Path | None = None,
+    price_mode: str = "raw",
 ) -> MarketPanel:
     """Load a panel read-only; this function never opens the source for writing."""
-    return MarketPanel.from_hdf5(hdf5_path, key=key, symbols_path=symbols_path)
+    panel = MarketPanel.from_hdf5(hdf5_path, key=key, symbols_path=symbols_path)
+    return panel_with_price_mode(panel, price_mode)
+
+
+def panel_with_price_mode(panel: MarketPanel, price_mode: str) -> MarketPanel:
+    """Return a panel whose daily returns follow the configured research mode."""
+    if price_mode == panel.price_mode:
+        return panel
+    if price_mode != "inverse_daily_returns":
+        if price_mode == "raw":
+            raise MarketDataError("cannot recover raw prices from a transformed panel")
+        raise MarketDataError("price_mode must be raw or inverse_daily_returns")
+    if panel.price_mode != "raw":
+        raise MarketDataError(
+            f"cannot apply {price_mode} to panel mode {panel.price_mode}"
+        )
+    transformed = np.full(panel.shape, np.nan, dtype=np.float64)
+    source = panel.adjusted_close
+    for column, symbol in enumerate(panel.symbols):
+        previous_raw: float | None = None
+        previous_transformed: float | None = None
+        for session_index in range(len(panel.dates)):
+            raw = float(source[session_index, column])
+            if not np.isfinite(raw) or raw <= 0:
+                previous_raw = None
+                previous_transformed = None
+                continue
+            if previous_raw is None or previous_transformed is None:
+                transformed[session_index, column] = 100.0
+            else:
+                raw_factor = raw / previous_raw
+                inverse_factor = 2.0 - raw_factor
+                if not np.isfinite(inverse_factor) or inverse_factor <= 0:
+                    raise MarketDataError(
+                        "inverse daily return is not positive for "
+                        f"{symbol} on {panel.dates[session_index]} "
+                        f"(raw daily return={raw_factor - 1.0})"
+                    )
+                value = previous_transformed * inverse_factor
+                if not np.isfinite(value) or value <= 0:
+                    raise MarketDataError(
+                        "inverse daily return series is not finite and positive for "
+                        f"{symbol} on {panel.dates[session_index]}"
+                    )
+                transformed[session_index, column] = value
+            previous_raw = raw
+            previous_transformed = float(transformed[session_index, column])
+    transformed.setflags(write=False)
+    return MarketPanel(
+        dates=panel.dates,
+        symbols=panel.symbols,
+        adjusted_close=transformed,
+        source_path=panel.source_path,
+        data_hash=panel.data_hash,
+        hdf5_key=panel.hdf5_key,
+        configured_symbols=panel.configured_symbols,
+        price_mode=price_mode,
+    )
 
 
 def audit_market_panel(
@@ -363,6 +426,7 @@ def audit_market_panel(
         max_repeat_count = max(max_repeat_count, count)
     return {
         "schema_version": 1,
+        "price_mode": panel.price_mode,
         "hdf5_path": str(panel.source_path),
         "hdf5_sha256": panel.data_hash,
         "symbols_path": str(Path(symbols_path).expanduser().resolve()),
@@ -407,10 +471,19 @@ def audit_market_panel(
             )[:20],
         },
         "adjusted_for_dividends_and_splits": "assumed_adjusted_close_unverified",
+        "research_price_semantics": (
+            "inverse_daily_return_proxy_not_tradable_short_accounting"
+            if panel.price_mode == "inverse_daily_returns"
+            else "raw_adjusted_close"
+        ),
         "universe_label": "CURRENT_SYMBOL_LIST_UNIVERSE",
         "limitation": (
             "Current symbol list cannot reconstruct historical index membership; "
             "results may have survivorship bias."
         ),
-        "fill_semantics": "next_available_adjusted_close",
+        "fill_semantics": (
+            "next_session_inverse_daily_return_proxy"
+            if panel.price_mode == "inverse_daily_returns"
+            else "next_available_adjusted_close"
+        ),
     }

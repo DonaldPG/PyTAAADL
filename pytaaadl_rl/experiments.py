@@ -956,6 +956,7 @@ def train_run(
         config.data.hdf5_path,
         key=config.data.hdf5_key,
         symbols_path=config.data.symbols_path,
+        price_mode=config.strategy.price_mode,
     )
     hashes = _input_hashes(config)
     run_dir, manifest = new_run(

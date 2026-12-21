@@ -23,6 +23,7 @@ class DataConfig:
 
 @dataclass(frozen=True, slots=True)
 class StrategyConfig:
+    price_mode: str = "raw"
     lookback_sessions: int = 252
     horizon_sessions: int = 21
     threshold_percent: float = 2.0
@@ -179,6 +180,7 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         return value
     if name in {
         "hdf5_key",
+        "price_mode",
         "weighting",
         "device",
         "split_mode",
@@ -320,6 +322,10 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("maximum_repeated_sessions_per_month cannot be negative")
     if strategy.repeat_return_atol < 0:
         raise ConfigError("repeat_return_atol must be nonnegative")
+    if strategy.price_mode not in {"raw", "inverse_daily_returns"}:
+        raise ConfigError(
+            "price_mode must be raw or inverse_daily_returns"
+        )
     if strategy.weighting != "equal":
         raise ConfigError("only strategy.weighting='equal' is supported")
     if costs.fractional_shares:

@@ -208,8 +208,16 @@ def _report_price_matrix(
         "reference": "DonaldPG/PyTAAA@cb76faf1f238e6a42056bdcc940b2a5b8a9e9fd0",
         "retrospective_marks": enabled,
         "quote_histories_persisted": False,
-        "execution_policy": "raw_same_session_with_held_position_fallback",
-        "fallback_source": "raw_observed_quotes",
+        "execution_policy": (
+            "inverse_proxy_same_session_with_held_position_fallback"
+            if panel.price_mode == "inverse_daily_returns"
+            else "raw_same_session_with_held_position_fallback"
+        ),
+        "fallback_source": (
+            "inverse_daily_return_proxy"
+            if panel.price_mode == "inverse_daily_returns"
+            else "raw_observed_quotes"
+        ),
         "repair_counts": counts,
     }
     return matrix, metadata
@@ -676,18 +684,34 @@ def _plot(
         if beat_bh_period_percent is not None else "unavailable"
     )
     train_score_label = f" | train_score {train_score:.3f}" if train_score is not None else ""
+    mode_label = (
+        " | inverse-return proxy"
+        if config.strategy.price_mode == "inverse_daily_returns"
+        else ""
+    )
     ax.set_title(
         f"Exploratory full-history backtest | run {run_id} | seed {seed} | epoch {epoch}"
         f" | beat_BH {score_label} | beat_BH2 {period_score_label}"
         f"{train_score_label}"
+        f"{mode_label}"
         f" | final ${plot_traded[-1]:,.0f}"
     )
-    note = (
+    mark_note = (
         "Retrospective repaired marks (memory only)"
         if config.data.preprocess_backtest_prices else "Raw price marks"
     )
+    note = (
+        f"Inverse-daily-return proxy, not tradable short accounting; {mark_note}"
+        if config.strategy.price_mode == "inverse_daily_returns"
+        else mark_note
+    )
+    execution_note = (
+        "synthetic inverse-return prices"
+        if config.strategy.price_mode == "inverse_daily_returns"
+        else "raw trade quotes"
+    )
     ax.text(
-        0.99, 0.98, f"{note}; raw trade quotes; bounded observed holding-price fallback",
+        0.99, 0.98, f"{note}; {execution_note}; bounded observed holding-price fallback",
         transform=ax.transAxes, va="top", ha="right", fontsize=8,
     )
     if holdings is not None:
@@ -1197,6 +1221,7 @@ def _simulate_full_history(
         or inputs.tolerance != config.strategy.repeat_return_atol
         or inputs.maximum_repeated_sessions != config.strategy.maximum_repeated_sessions_per_month
         or inputs.preprocessing_enabled != config.data.preprocess_backtest_prices
+        or inputs.panel.price_mode != config.strategy.price_mode
     ):
         raise MarketDataError("shared full-history inputs do not match panel/configuration")
     eligible_by_fill = inputs.eligible_by_fill
@@ -1342,6 +1367,7 @@ def _simulate_full_history(
     train_score = _train_score(traded_array, config.artifacts.score_threshold_sharpe_gain_dd)
     return {
         "status": "completed", "exploratory_full_history": True,
+        "price_mode": config.strategy.price_mode,
         "seed": seed, "selected_epoch": epoch,
         "dates": [value.isoformat() for value in dates],
         "traded_values": traded_values, "bh_values": bh_values,

@@ -19,6 +19,11 @@ implemented behavior; place historical reasoning and unimplemented proposals in
 - The deterministic inference path uses clipped raw logits as the configured
   selection score and ranks qualifying stocks by the unclipped logits. Equal
   logits use symbol order.
+- `strategy.price_mode` defaults to `raw`. The experimental
+  `inverse_daily_returns` mode constructs a synthetic positive price path in
+  which every session's simple return is the sign-reversed raw adjusted-close
+  return. The same path drives features, labels, pseudo-prices, fills, portfolio
+  marks, rewards, baselines, and reports.
 - Training is multi-seed and saves every epoch. The best calibration checkpoint
   is the default inference checkpoint; a separate best development checkpoint
   is retained for comparison.
@@ -188,6 +193,9 @@ Relevant TOML controls for these diagrams:
 - The production simulator uses equal conceptual slot budgets, integer shares,
   cash remainders, and modeled transaction costs. Do not introduce fractional
   stock shares into the active path.
+- The inverse-daily-return mode is a research proxy implemented with the
+  existing long-position accounting. It is not a true short account and models
+  no borrow availability, margin, borrow fee, or short liquidation behavior.
 - Repeated-price exclusions, unavailable fills, and whole-share affordability
   must remain explicit; never silently invent a quote or exposure.
 - Repeated-price exclusions count flat sessions and repeated absolute

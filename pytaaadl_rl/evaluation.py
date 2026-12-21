@@ -116,6 +116,7 @@ def _panel_from_config(config: ExperimentConfig) -> MarketPanel:
         config.data.hdf5_path,
         key=config.data.hdf5_key,
         symbols_path=config.data.symbols_path,
+        price_mode=config.strategy.price_mode,
     )
 
 
@@ -499,6 +500,7 @@ def evaluate_run(
     ]
     output = {
         "role": role,
+        "price_mode": config.strategy.price_mode,
         "run_id": run_id,
         "split": {
             **split.metadata(),
@@ -608,7 +610,13 @@ def recommend(
         "input_cash": portfolio.cash,
         "input_shares": dict(portfolio.shares),
         "prior_turnover": prior_turnover,
-        "advisory": "Experimental research output, not investment advice.",
+        "price_mode": config.strategy.price_mode,
+        "advisory": (
+            "Inverse-daily-return research proxy, not tradable short accounting; "
+            "experimental output and not investment advice."
+            if config.strategy.price_mode == "inverse_daily_returns"
+            else "Experimental research output, not investment advice."
+        ),
     }
 
 
@@ -636,6 +644,7 @@ def report_run(
             )
     report = {
         "schema_version": 1,
+        "price_mode": config_from_dict(manifest.resolved_config).strategy.price_mode,
         "run_id": run_id,
         "software_status": manifest.software_status,
         "economic_assessment": manifest.economic_assessment,
@@ -833,6 +842,7 @@ def run_baseline(
     )
     return {
         "baseline": baseline,
+        "price_mode": config.strategy.price_mode,
         "role": "validation",
         "validation_year": split.validation_year,
         "split": {

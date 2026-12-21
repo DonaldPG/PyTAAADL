@@ -14,6 +14,7 @@ from pytaaadl_rl.environment import (
 )
 from pytaaadl_rl.baselines import no_trade
 from pytaaadl_rl.selection import ProbabilityPrediction, select_probabilities
+from pytaaadl_rl.data import panel_with_price_mode
 
 
 def selection(symbols: tuple[str, ...], *, k: int = 2):
@@ -135,6 +136,33 @@ def test_fractional_shares_are_rejected() -> None:
 
 def test_exact_reward_uses_next_pre_trade_value() -> None:
     assert realized_reward(100.0, 110.0) == math.log(1.1)
+
+
+def test_inverse_price_drop_increases_portfolio_value(synthetic_panel) -> None:
+    inverse = panel_with_price_mode(synthetic_panel, "inverse_daily_returns")
+    symbol = "AAPL"
+    column = inverse.symbols.index(symbol)
+    session = 301
+    raw_change = (
+        synthetic_panel.adjusted_close[session + 1, column]
+        / synthetic_panel.adjusted_close[session, column]
+        - 1.0
+    )
+    assert raw_change < 0
+    state = PortfolioState(
+        cash=0.0,
+        shares={symbol: 1},
+        account_value=float(inverse.adjusted_close[session, column]),
+    )
+
+    next_value = mark_to_market(
+        state, {symbol: float(inverse.adjusted_close[session + 1, column])}
+    )
+
+    assert next_value > state.account_value
+    assert realized_reward(state.account_value, next_value) == pytest.approx(
+        math.log(1.0 - raw_change)
+    )
 
 
 def test_monthly_backtest_resets_account_after_omitted_segment(

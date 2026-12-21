@@ -119,6 +119,7 @@ def _audit(args: argparse.Namespace) -> dict[str, Any]:
         config.data.hdf5_path,
         key=config.data.hdf5_key,
         symbols_path=config.data.symbols_path,
+        price_mode=config.strategy.price_mode,
     )
     return audit_market_panel(
         panel,
@@ -206,6 +207,7 @@ def _sample_configs(args: argparse.Namespace) -> dict[str, Any]:
         base.data.hdf5_path,
         key=base.data.hdf5_key,
         symbols_path=base.data.symbols_path,
+        price_mode=base.strategy.price_mode,
     )
     years = complete_years(panel)[:-2]
     if not years:

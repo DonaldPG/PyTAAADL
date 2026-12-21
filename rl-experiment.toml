@@ -5,6 +5,7 @@ hdf5_key = "SP500_Symbols"
 preprocess_backtest_prices = true
 
 [strategy]
+price_mode = "inverse_daily_returns"
 lookback_sessions = 252
 horizon_sessions = 21
 threshold_percent = 2.0
@@ -54,7 +55,7 @@ adaptive_threshold_minimum = 0.0
 adaptive_threshold_maximum = 2.0
 
 [artifacts]
-root = "../pyTAAA_runs/rl-mode"
+root = "../pyTAAA_runs/rl-mode-short-only"
 holdout_approved = false
 seed_backtest_plot = true
 epoch_backtest_plots = "score"
