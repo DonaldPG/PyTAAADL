@@ -959,7 +959,14 @@ def combine_full_history_reports(
         for epoch, data, _ in candidates
         if epoch not in {calibration_epoch, development_epoch, best_epoch, train_epoch}
     ]
-    if render_plot:
+    has_nonflat_history = any(
+        not np.all(
+            np.asarray(data["traded_values"], dtype=float)
+            == config.costs.initial_account_value
+        )
+        for _epoch, data, _report in candidates
+    )
+    if render_plot and has_nonflat_history:
         _plot(
             plot_path or run_dir / calibration["plot"],
             [date.fromisoformat(item) for item in calibration_data["dates"]],
@@ -1406,9 +1413,12 @@ def report_full_history(
     dates = [date.fromisoformat(value) for value in result["dates"]]
     traded_array = np.asarray(result["traded_values"])
     bh_array = np.asarray(result["bh_values"])
-    plot_created = (
+    requested_plot = (
         train_score > config.artifacts.score_min_train_score
         if render_plot == "score" else render_plot is True
+    )
+    plot_created = requested_plot and not np.all(
+        traded_array == config.costs.initial_account_value
     )
     stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
     if plot_created:

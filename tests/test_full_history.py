@@ -437,6 +437,42 @@ def test_score_mode_plots_only_epochs_above_train_score_threshold(
     assert plotted == ([(tmp_path / result["plot"], score)] if created else [])
 
 
+@pytest.mark.parametrize(
+    ("epoch_values", "created"),
+    [
+        ([100_000.0, 100_000.0, 100_000.0], False),
+        ([100_000.0, 100_001.0, 100_000.0], True),
+    ],
+)
+def test_flat_traded_history_is_checked_separately_for_each_epoch(
+    tmp_path, monkeypatch, epoch_values, created,
+):
+    config = load_config()
+    plotted = []
+    result = {
+        "status": "completed",
+        "train_score": 1.0,
+        "beat_bh_percent": 50.0,
+        "beat_BH_pct": 50.0,
+        "months": [],
+        "dates": ["2020-01-02", "2020-01-03", "2020-01-06"],
+        "traded_values": epoch_values,
+        "bh_values": [100_000.0, 101_000.0, 102_000.0],
+        "traded": {"final_value": epoch_values[-1]},
+        "bh": {"final_value": 102_000.0},
+    }
+    monkeypatch.setattr(full_history, "_simulate_full_history", lambda *_a, **_k: result)
+    monkeypatch.setattr(full_history, "_plot", lambda *a, **k: plotted.append(a[0]))
+
+    report = full_history.report_full_history(
+        None, config, None, tmp_path, "fixture", 1, 7,
+        render_plot=True,
+    )
+
+    assert report["plot_created"] is created
+    assert plotted == ([tmp_path / report["plot"]] if created else [])
+
+
 def test_summary_table_aligns_columns_for_large_and_unavailable_values():
     report = {
         "traded": {"final_value": 3_301_620_819, "sharpe": 1.363},
