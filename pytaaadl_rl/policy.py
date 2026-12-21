@@ -129,9 +129,8 @@ def sample_plackett_luce(
     if probabilities.shape[0] == 0:
         return SampledAction((), (), probabilities.sum())
 
-    candidates = torch.nonzero(
-        probabilities > minimum_selection_probability, as_tuple=False
-    ).flatten()
+    candidate_mask = probabilities > minimum_selection_probability
+    candidates = torch.nonzero(candidate_mask, as_tuple=False).flatten()
     if candidates.numel() == 0:
         return SampledAction((), (), probabilities.sum() * 0.0)
     remaining = candidates.clone()
@@ -139,15 +138,24 @@ def sample_plackett_luce(
     ordered_probabilities: list[float] = []
     log_parts: list[Tensor] = []
     action_length = min(number_stocks, remaining.numel())
+    if probabilities.device.type == "mps":
+        all_indexes = torch.arange(probabilities.numel(), device=probabilities.device)
     for _ in range(action_length):
-        weights = probabilities[remaining].clamp_min(minimum_weight)
+        if probabilities.device.type == "mps":
+            # MPS advanced-index backward is not deterministic in PyTorch 2.13.
+            weights = probabilities.masked_select(candidate_mask)
+        else:
+            weights = probabilities[remaining]
+        weights = weights.clamp_min(minimum_weight)
         local = torch.multinomial(weights, 1, generator=generator)
         denominator = weights.sum()
         chosen = remaining[local[0]]
         sampled.append(int(chosen.item()))
         ordered_probabilities.append(float(probabilities[chosen].detach().item()))
-        log_parts.append(torch.log(weights[local[0]]) - torch.log(denominator))
+        log_parts.append(torch.log(weights[int(local.item())]) - torch.log(denominator))
         remaining = remaining[torch.arange(remaining.numel(), device=remaining.device) != local[0]]
+        if probabilities.device.type == "mps":
+            candidate_mask = candidate_mask & (all_indexes != chosen)
     return SampledAction(
         tuple(sampled),
         tuple(ordered_probabilities),
@@ -170,11 +178,20 @@ def plackett_luce_log_probability(
         raise IndexError("ordered action index out of range")
     remaining = list(range(probabilities.numel()))
     terms: list[Tensor] = []
+    if probabilities.device.type == "mps":
+        remaining_mask = torch.ones_like(probabilities, dtype=torch.bool)
+        all_indexes = torch.arange(probabilities.numel(), device=probabilities.device)
     for selected in ordered_indexes:
-        weights = probabilities[remaining].clamp_min(MINIMUM_PL_WEIGHT)
+        if probabilities.device.type == "mps":
+            weights = probabilities.masked_select(remaining_mask)
+        else:
+            weights = probabilities[remaining]
+        weights = weights.clamp_min(MINIMUM_PL_WEIGHT)
         local = remaining.index(selected)
         terms.append(torch.log(weights[local]) - torch.log(weights.sum()))
         remaining.pop(local)
+        if probabilities.device.type == "mps":
+            remaining_mask = remaining_mask & (all_indexes != selected)
     return torch.stack(terms).sum()
 
 

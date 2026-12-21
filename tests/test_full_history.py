@@ -93,7 +93,10 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
     assert bh == pytest.approx([250_000, 125_000])
 
 
-def test_plot_titles_holdings_and_legends_use_requested_layout(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("train_score", "score_label"), [(0.85714, "0.857"), (0.0, "0.000")])
+def test_plot_titles_holdings_and_legends_use_requested_layout(
+    tmp_path, monkeypatch, train_score, score_label,
+):
     from matplotlib.axes import Axes
 
     original_set_title = Axes.set_title
@@ -130,12 +133,13 @@ def test_plot_titles_holdings_and_legends_use_requested_layout(tmp_path, monkeyp
         89,
         42.1,
         beat_bh_period_percent=57.1,
+        train_score=train_score,
         holdings=(date(2026, 12, 1), ("XOM", "GOOG", "AMZN")),
     )
 
     assert titles == [
         "Exploratory full-history backtest | run 3a1dfd600c956f75 | seed 1 "
-        "| epoch 89 | beat_BH 42.1% | beat_BH2 57.1% | final $11,000"
+        f"| epoch 89 | beat_BH 42.1% | beat_BH2 57.1% | train_score {score_label} | final $11,000"
     ]
     assert legends == ["upper left", "upper left"]
     holdings_text = next(item for item in texts if item[2].startswith("stock holdings"))
@@ -417,7 +421,7 @@ def test_score_mode_plots_only_epochs_above_train_score_threshold(
         config, strategy=replace(config.strategy, lookback_sessions=2, number_stocks=2),
     )
     plotted = []
-    monkeypatch.setattr(full_history, "_plot", lambda *args, **kwargs: plotted.append(args[0]))
+    monkeypatch.setattr(full_history, "_plot", lambda *args, **kwargs: plotted.append((args[0], kwargs["train_score"])))
     monkeypatch.setattr(full_history, "_train_score", lambda _values, _thresholds: score)
     monkeypatch.setattr(
         full_history, "_predict_selection",
@@ -430,7 +434,7 @@ def test_score_mode_plots_only_epochs_above_train_score_threshold(
     assert result["plot_created"] is created
     assert result["train_score"] == score
     assert json.loads((tmp_path / result["data"]).read_text())["train_score"] == score
-    assert plotted == ([tmp_path / result["plot"]] if created else [])
+    assert plotted == ([(tmp_path / result["plot"], score)] if created else [])
 
 
 def test_summary_table_aligns_columns_for_large_and_unavailable_values():
