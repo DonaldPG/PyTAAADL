@@ -596,6 +596,10 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     bh = (100_000 * 1.02 ** elapsed).tolist()
     data = {
         "selected_epoch": 1, "traded_values": model, "bh_values": bh,
+        "dates": [
+            value.date().isoformat()
+            for value in pd.bdate_range("2007-01-02", periods=count + 1)
+        ],
         "traded": {"final_value": model[-1]}, "bh": {"final_value": bh[-1]},
         "beat_bh_percent": 42.8, "beat_BH_pct": 57.1,
     }
@@ -634,6 +638,12 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
             for portfolio in ("model", "bh") for years in full_history.REPORT_YEARS
             for metric in ("sharpe", "annualized_gain", "average_drawdown")
         ),
+        *(
+            f"{portfolio}_{metric}_{label}"
+            for label, _start, _end in full_history.HISTORICAL_PERIODS
+            for portfolio in ("traded", "bh")
+            for metric in ("sharpe", "sortino")
+        ),
     ]
     assert len(rows) == 2
     row = next(item for item in rows if item["run_id"] == "run-id")
@@ -657,6 +667,15 @@ def test_epoch_csv_contains_period_metrics_and_replaces_only_same_seed(tmp_path)
     assert float(row["model_average_drawdown_1y"]) == pytest.approx(0.0)
     assert row["model_sharpe_20y"] == row["bh_annualized_gain_5y"] == ""
     assert float(row["beat_BH_pct"]) == 57.1
+    for label, _start, _end in full_history.HISTORICAL_PERIODS:
+        for portfolio in ("traded", "bh"):
+            assert f"{portfolio}_sharpe_{label}" in row
+            assert f"{portfolio}_sortino_{label}" in row
+    assert row["traded_sharpe_2007_2008"] != ""
+    assert row["traded_sortino_2007_2008"] != ""
+    assert row["bh_sharpe_2007_2008"] != ""
+    assert row["bh_sortino_2007_2008"] != ""
+    assert row["traded_sharpe_2015"] == ""
 
 
 def test_epoch_csv_prefixes_seed_for_fixed_withholding(tmp_path) -> None:

@@ -19,6 +19,7 @@ import numpy as np
 from .artifacts import atomic_write_bytes, local_timestamp
 from .config import ExperimentConfig, config_dict
 from .data import MarketDataError
+from .full_history import HISTORICAL_PERIODS, calendar_period_metrics
 
 
 REGIME_NAMES = ("bear", "neutral", "bull")
@@ -384,6 +385,16 @@ def write_scenario_epoch_csv(
             ):
                 row.setdefault(f"{window_id}_{suffix}", "")
     row.update(dict(development.get("regime_metrics", {})))
+    for label, start_year, end_year in HISTORICAL_PERIODS:
+        for portfolio, values in (
+            ("traded", traded),
+            ("bh", benchmark),
+        ):
+            sharpe, sortino = calendar_period_metrics(
+                dates, values, start_year, end_year
+            )
+            row[f"{portfolio}_sharpe_{label}"] = sharpe
+            row[f"{portfolio}_sortino_{label}"] = sortino
     _write_csv_rows(
         run_dir / "epoch-metrics.csv",
         [row],

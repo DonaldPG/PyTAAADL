@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pytaaadl_rl.config import load_config
+from pytaaadl_rl.full_history import calendar_period_metrics
 from pytaaadl_rl.scenario_reporting import (
     compare_scenario_runs,
     development_regime_metrics,
@@ -215,6 +217,33 @@ def test_development_regime_metrics_use_permitted_result_dates(
     assert metrics["bear_01_traded_return"] == pytest.approx(-0.01)
     assert metrics["bear_01_mean_exposure"] == 0.0
     assert metrics["bull_01_traded_return"] == pytest.approx(6 / 99)
+
+
+def test_calendar_period_metrics_calculate_daily_sharpe_and_sortino() -> None:
+    dates = [
+        date(2007, 1, 2),
+        date(2007, 1, 3),
+        date(2007, 1, 4),
+        date(2008, 1, 2),
+        date(2015, 1, 2),
+    ]
+    values = [100.0, 101.0, 100.0, 102.0, 110.0]
+
+    sharpe, sortino = calendar_period_metrics(dates, np.asarray(values), 2007, 2008)
+    returns = np.asarray([0.01, 100 / 101 - 1, 0.02])
+    expected_sharpe = returns.mean() / returns.std(ddof=1) * np.sqrt(252.0)
+    downside = returns[returns < 0]
+    expected_sortino = (
+        returns.mean()
+        / np.sqrt(np.mean(np.square(downside)))
+        * np.sqrt(252.0)
+    )
+
+    assert sharpe == pytest.approx(expected_sharpe)
+    assert sortino == pytest.approx(expected_sortino)
+    assert calendar_period_metrics(
+        dates, np.asarray(values), 2021, 2022
+    ) == (None, None)
 
 
 def test_paired_scenario_comparison_separates_control_from_benchmark(

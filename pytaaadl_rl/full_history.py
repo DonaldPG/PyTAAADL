@@ -330,6 +330,11 @@ class RiskMetrics(TypedDict):
 
 
 REPORT_YEARS = (20, 15, 10, 5, 3, 2, 1)
+HISTORICAL_PERIODS = (
+    ("2007_2008", 2007, 2008),
+    ("2015", 2015, 2015),
+    ("2021_2022", 2021, 2022),
+)
 PROBABILITY_BIN_EDGES = np.asarray((
     0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40,
     0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85,
@@ -372,6 +377,27 @@ def _period_metrics(values: np.ndarray, years: int) -> tuple[float | None, float
     metrics = _risk_metrics(values[-periods - 1:])
     annual = (1.0 + metrics["profit"]) ** (1.0 / years) - 1.0
     return metrics["sharpe"], annual, metrics["average_drawdown"]
+
+
+def calendar_period_metrics(
+    dates: Sequence[date],
+    values: np.ndarray,
+    start_year: int,
+    end_year: int,
+) -> tuple[float | None, float | None]:
+    """Return annualized daily Sharpe and Sortino for an inclusive period."""
+    if len(dates) != len(values):
+        raise MarketDataError("period dates and values must have equal lengths")
+    indexes = [
+        index
+        for index, value in enumerate(dates)
+        if start_year <= value.year <= end_year
+    ]
+    if len(indexes) < 2:
+        return None, None
+    selected = np.asarray(values[indexes[0] : indexes[-1] + 1], dtype=float)
+    metrics = _risk_metrics(selected)
+    return metrics["sharpe"], metrics["sortino"]
 
 
 def _beat_bh_period_percent(traded: np.ndarray, bh: np.ndarray) -> float:
@@ -1052,10 +1078,25 @@ def write_full_history_csv(
         for portfolio in ("model", "bh") for years in REPORT_YEARS
         for metric in ("sharpe", "annualized_gain", "average_drawdown")
     )
+    historical_period_fields = [
+        f"{portfolio}_{metric}_{label}"
+        for label, _start, _end in HISTORICAL_PERIODS
+        for portfolio in ("traded", "bh")
+        for metric in ("sharpe", "sortino")
+    ]
+    prior_current_fields = list(fields)
+    fields.extend(historical_period_fields)
     added_fields = ("withheld_stock_fraction", "fixed_withheld_symbols_path", "train_score")
     pre_train_score_fields = [field for field in fields if field not in added_fields]
+    prior_pre_train_score_fields = [
+        field for field in prior_current_fields if field not in added_fields
+    ]
     previous_fields = [
         field for field in pre_train_score_fields
+        if field not in ("val_start_year", "val_end_year")
+    ]
+    prior_previous_fields = [
+        field for field in prior_pre_train_score_fields
         if field not in ("val_start_year", "val_end_year")
     ]
     legacy_fields = [
@@ -1077,7 +1118,13 @@ def write_full_history_csv(
         with path.open(newline="", encoding="utf-8") as stream:
             reader = csv.DictReader(stream)
             if reader.fieldnames not in (
-                fields, pre_train_score_fields, previous_fields, legacy_fields,
+                fields,
+                pre_train_score_fields,
+                previous_fields,
+                prior_current_fields,
+                prior_pre_train_score_fields,
+                prior_previous_fields,
+                legacy_fields,
             ):
                 raise MarketDataError("full-history CSV schema does not match")
             existing = [
@@ -1133,6 +1180,27 @@ def write_full_history_csv(
                     period_metrics[(portfolio, years)], strict=True,
                 ):
                     row[f"{portfolio}_{metric}_{years}y"] = value
+        report_dates = (
+            [date.fromisoformat(value) for value in data["dates"]]
+            if "dates" in data
+            else []
+        )
+        for label, start_year, end_year in HISTORICAL_PERIODS:
+            for portfolio, key in (
+                ("traded", "traded_values"),
+                ("bh", "bh_values"),
+            ):
+                if report_dates:
+                    sharpe, sortino = calendar_period_metrics(
+                        report_dates,
+                        np.asarray(data[key], dtype=float),
+                        start_year,
+                        end_year,
+                    )
+                else:
+                    sharpe = sortino = None
+                row[f"{portfolio}_sharpe_{label}"] = sharpe
+                row[f"{portfolio}_sortino_{label}"] = sortino
         row["beat_BH_pct"] = data["beat_BH_pct"]
         row["train_score"] = _train_score(
             np.asarray(data["traded_values"], dtype=float),

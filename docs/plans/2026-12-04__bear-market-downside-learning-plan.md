@@ -558,6 +558,18 @@ unavailable_fills, unaffordable_fill_count
 best_calibration, best_development
 ```
 
+Each epoch CSV must also contain traded and eligible-basket Sharpe and Sortino
+columns for the fixed historical comparison periods:
+
+```text
+traded_sharpe_2007_2008, bh_sharpe_2007_2008
+traded_sortino_2007_2008, bh_sortino_2007_2008
+traded_sharpe_2015, bh_sharpe_2015
+traded_sortino_2015, bh_sortino_2015
+traded_sharpe_2021_2022, bh_sharpe_2021_2022
+traded_sortino_2021_2022, bh_sortino_2021_2022
+```
+
 For each fixed window in `regimes.json`, add:
 
 ```text
