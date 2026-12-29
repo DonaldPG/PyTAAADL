@@ -17,8 +17,18 @@ from torch.optim import Adam
 
 from .features import FeatureNormalizer
 from .environment import PortfolioState, mark_to_market, rebalance, realized_reward
-from .policy import SampledAction, StockSelectionPolicy, sample_plackett_luce
-from .selection import ProbabilityPrediction, Selection, select_probabilities
+from .policy import (
+    SampledAction,
+    StockSelectionPolicy,
+    sample_plackett_luce,
+    sample_portfolio_action,
+)
+from .selection import (
+    ProbabilityPrediction,
+    Selection,
+    select_exposure,
+    select_probabilities,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +53,11 @@ class TrainingConfig:
     commission_bps: float = 10.0
     slippage_bps: float = 5.0
     impact_bps: float = 0.0
+    exposure_mode: str = "fixed"
+    exposure_entropy_weight: float = 0.01
+    exposure_policy_weight: float = 1.0
+    exposure_inference_mode: str = "argmax"
+    exposure_minimum_probability: float = 0.0
 
     def __post_init__(self) -> None:
         if self.learning_rate <= 0:
@@ -80,6 +95,18 @@ class TrainingConfig:
             raise ValueError("initial_account_value must be positive")
         if min(self.commission_bps, self.slippage_bps, self.impact_bps) < 0:
             raise ValueError("cost basis points must be nonnegative")
+        if self.exposure_mode not in {"fixed", "learned"}:
+            raise ValueError("exposure_mode must be fixed or learned")
+        if self.exposure_inference_mode != "argmax":
+            raise ValueError("exposure_inference_mode must be argmax")
+        if min(
+            self.exposure_entropy_weight,
+            self.exposure_policy_weight,
+            self.exposure_minimum_probability,
+        ) < 0:
+            raise ValueError("exposure weights must be nonnegative")
+        if self.exposure_minimum_probability > 1.0:
+            raise ValueError("exposure_minimum_probability must be in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +156,19 @@ class LossBreakdown:
     relative_ranking_loss: Tensor = field(
         default_factory=lambda: torch.tensor(0.0)
     )
+    exposure_policy_gradient: Tensor = field(
+        default_factory=lambda: torch.tensor(0.0)
+    )
+    exposure_entropy: Tensor = field(
+        default_factory=lambda: torch.tensor(0.0)
+    )
+    stock_policy_gradient: Tensor = field(
+        default_factory=lambda: torch.tensor(0.0)
+    )
+    mean_exposure_slots: float = 0.0
+    all_cash_action_fraction: float = 0.0
+    exposure_action_counts: tuple[int, ...] = ()
+    exposure_head_gradient_norm: float = 0.0
 
     @property
     def total_loss(self) -> Tensor:
@@ -285,6 +325,13 @@ class ReinforceTrainer:
                     reset()
         self.model = model.to(self.device)
         self.config = config
+        if config.exposure_mode == "learned":
+            if model.number_stocks != config.number_stocks:
+                raise ValueError(
+                    "learned exposure model and training K are incompatible"
+                )
+        elif model.number_stocks is not None:
+            raise ValueError("fixed exposure training requires a stock-only model")
         self.normalizer = normalizer
         self.optimizer = Adam(self.model.parameters(), lr=config.learning_rate)
         self.baseline = 0.0
@@ -330,6 +377,10 @@ class ReinforceTrainer:
         episode_rewards: list[list[float]] = []
         actions: list[SampledAction] = []
         action_flags: list[bool] = []
+        exposure_terms: list[Tensor] = []
+        stock_terms: list[Tensor] = []
+        entropy_terms: list[Tensor] = []
+        sampled_exposure_slots: list[int] = []
         for episode in episodes:
             if not episode:
                 continue
@@ -343,6 +394,7 @@ class ReinforceTrainer:
             episode_actions: list[SampledAction] = []
             for decision in episode:
                 features = decision.stock_features.to(self.device)
+                fill_prices: dict[str, float] = {}
                 if self.normalizer is not None:
                     features = self.normalizer.transform(features)
                 if not isinstance(features, Tensor):
@@ -393,12 +445,76 @@ class ReinforceTrainer:
                     )
                     ranking_sums.append(ranking_sum)
                     ranking_pair_count += pair_count
-                action = sample_plackett_luce(
-                    probabilities,
-                    number_stocks=self.config.number_stocks,
-                    minimum_selection_probability=0.0,
-                    generator=self.generator,
-                )
+                if self.config.exposure_mode == "learned":
+                    assert self.model.exposure_head is not None
+                    exposure_logits = self.model.forward_exposure_logits(context)
+                    executable_set = set(decision.reward_excluded_symbols)
+                    executable_indexes = tuple(
+                        index
+                        for index, symbol in enumerate(
+                            decision.symbols
+                            or tuple(str(index) for index in range(probabilities.numel()))
+                        )
+                        if symbol not in executable_set
+                    )
+                    executable_mask = torch.tensor(
+                        [
+                            index in set(executable_indexes)
+                            for index in range(probabilities.numel())
+                        ],
+                        dtype=torch.bool,
+                        device=probabilities.device,
+                    )
+                    executable_probabilities = probabilities.masked_select(
+                        executable_mask
+                    )
+                    local_action = sample_portfolio_action(
+                        executable_probabilities,
+                        exposure_logits,
+                        number_stocks=self.config.number_stocks,
+                        minimum_exposure_probability=(
+                            self.config.exposure_minimum_probability
+                        ),
+                        generator=self.generator,
+                    )
+                    action = replace(
+                        local_action,
+                        ordered_indexes=tuple(
+                            executable_indexes[index]
+                            for index in local_action.ordered_indexes
+                        ),
+                    )
+                    allowed_count = min(
+                        self.config.number_stocks,
+                        executable_probabilities.numel(),
+                    )
+                    exposure_probabilities = torch.softmax(
+                        exposure_logits[: allowed_count + 1], dim=0
+                    ).clamp_min(self.config.exposure_minimum_probability)
+                    exposure_probabilities = (
+                        exposure_probabilities / exposure_probabilities.sum()
+                    )
+                    action_entropy = -(
+                        exposure_probabilities
+                        * torch.log(exposure_probabilities)
+                    ).sum()
+                    assert action.exposure_log_probability is not None
+                    assert action.stock_log_probability is not None
+                    exposure_terms.append(action.exposure_log_probability)
+                    stock_terms.append(action.stock_log_probability)
+                    entropy_terms.append(action_entropy)
+                    sampled_exposure_slots.append(action.exposure_slots)
+                else:
+                    action = sample_plackett_luce(
+                        probabilities,
+                        number_stocks=self.config.number_stocks,
+                        minimum_selection_probability=0.0,
+                        generator=self.generator,
+                    )
+                    exposure_terms.append(probabilities.sum() * 0.0)
+                    stock_terms.append(action.log_probability)
+                    entropy_terms.append(probabilities.sum() * 0.0)
+                    sampled_exposure_slots.append(len(action.ordered_indexes))
                 if decision.has_execution_data:
                     selected_indexes = action.ordered_indexes
                     selected = tuple(decision.symbols[index] for index in selected_indexes)
@@ -463,10 +579,17 @@ class ReinforceTrainer:
                 episode_actions.append(action)
                 actions.append(action)
                 log_terms.append(action.log_probability)
-                if decision.has_execution_data and reward_excluded:
+                if (
+                    self.config.exposure_mode == "fixed"
+                    and decision.has_execution_data
+                    and reward_excluded
+                ):
                     action_flags.append(False)
                 else:
-                    action_flags.append(not action.all_cash)
+                    action_flags.append(
+                        self.config.exposure_mode == "learned"
+                        or not action.all_cash
+                    )
             returns.append(
                 return_to_go(realized, self.config.discount_factor).to(self.device)
             )
@@ -516,11 +639,24 @@ class ReinforceTrainer:
         active = torch.tensor(action_flags, device=self.device)
         advantages = centered_returns - self.baseline
         if torch.any(active):
-            policy_gradient = -(
-                advantages.masked_select(active) * flat_log_terms.masked_select(active)
+            active_advantages = advantages.masked_select(active)
+            active_exposure_terms = torch.stack(exposure_terms).masked_select(active)
+            active_stock_terms = torch.stack(stock_terms).masked_select(active)
+            exposure_policy_gradient = -(
+                self.config.exposure_policy_weight
+                * active_advantages
+                * active_exposure_terms
             ).mean()
+            stock_policy_gradient = -(
+                self.config.exposure_policy_weight
+                * active_advantages
+                * active_stock_terms
+            ).mean()
+            policy_gradient = exposure_policy_gradient + stock_policy_gradient
         else:
             policy_gradient = flat_log_terms.sum() * 0.0
+            exposure_policy_gradient = flat_log_terms.sum() * 0.0
+            stock_policy_gradient = flat_log_terms.sum() * 0.0
         if valid_label_counts:
             probability_bce = torch.stack(bce_sums).sum() / valid_label_counts
         else:
@@ -532,16 +668,22 @@ class ReinforceTrainer:
         else:
             relative_ranking_loss = flat_log_terms.sum() * 0.0
         l2 = l2_parameter_penalty(self.model)
+        exposure_entropy = torch.stack(entropy_terms).mean()
         loss = (
             policy_gradient
             + self.config.probability_loss_weight * probability_bce
             + self.config.relative_score_weight * relative_ranking_loss
             + self.config.l2_weight * l2
+            - self.config.exposure_entropy_weight * exposure_entropy
         )
         loss.backward()
         parameters = [p for p in self.model.parameters() if p.grad is not None]
         if parameters:
-            if any(not torch.isfinite(parameter.grad).all() for parameter in parameters):
+            if any(
+                not torch.isfinite(gradient).all()
+                for parameter in parameters
+                if (gradient := parameter.grad) is not None
+            ):
                 raise RuntimeError("training produced a non-finite gradient")
             grad_norm = float(
                 torch.nn.utils.clip_grad_norm_(
@@ -550,6 +692,19 @@ class ReinforceTrainer:
             )
         else:
             grad_norm = 0.0
+        exposure_head_gradient_norm = 0.0
+        if self.model.exposure_head is not None:
+            exposure_gradients = [
+                parameter.grad.detach().reshape(-1)
+                for parameter in self.model.exposure_head.parameters()
+                if parameter.grad is not None
+            ]
+            if exposure_gradients:
+                exposure_head_gradient_norm = float(
+                    torch.linalg.vector_norm(
+                        torch.cat(exposure_gradients)
+                    ).item()
+                )
         self.optimizer.step()
         self.baseline += self.config.baseline_rate * (
             float(raw_returns.mean().item()) - self.baseline
@@ -564,6 +719,18 @@ class ReinforceTrainer:
             actions=tuple(actions),
             advantages=advantages.detach(),
             relative_ranking_loss=relative_ranking_loss.detach(),
+            exposure_policy_gradient=exposure_policy_gradient.detach(),
+            exposure_entropy=exposure_entropy.detach(),
+            stock_policy_gradient=stock_policy_gradient.detach(),
+            mean_exposure_slots=float(np.mean(sampled_exposure_slots)),
+            all_cash_action_fraction=float(
+                np.mean([slots == 0 for slots in sampled_exposure_slots])
+            ),
+            exposure_action_counts=tuple(
+                sampled_exposure_slots.count(level)
+                for level in range(self.config.number_stocks + 1)
+            ),
+            exposure_head_gradient_norm=exposure_head_gradient_norm,
         )
 
     def evaluate_calibration(
@@ -571,7 +738,7 @@ class ReinforceTrainer:
         episodes: Sequence[Sequence[TrainingDecision]],
         *,
         minimum_selection_probability: float,
-    ) -> dict[str, float | int | None]:
+    ) -> dict[str, float | int | str | None]:
         """Score a model deterministically without changing training state."""
         complete = tuple(tuple(episode) for episode in episodes if episode)
         if not complete:
@@ -594,6 +761,7 @@ class ReinforceTrainer:
         with torch.no_grad():
             for episode in complete:
                 for decision in episode:
+                    fill_prices: dict[str, float] = {}
                     if previous_segment is not None and decision.segment != previous_segment:
                         state = PortfolioState(
                             self.config.initial_account_value,
@@ -653,18 +821,44 @@ class ReinforceTrainer:
                         )
                         if symbol not in excluded
                     ]
-                    selection = select_probabilities(
-                        ProbabilityPrediction(
-                            {symbol: probability for symbol, probability, _ in scored},
-                            model_version="StockSelectionPolicy",
-                            logits={symbol: logit for symbol, _, logit in scored},
-                        ),
-                        [symbol for symbol, _, _ in scored],
-                        minimum_selection_probability=minimum_selection_probability,
-                        number_stocks=self.config.number_stocks,
-                        decision_date=decision.fill_date,
-                        fill_date=decision.fill_date,
+                    prediction = ProbabilityPrediction(
+                        {symbol: probability for symbol, probability, _ in scored},
+                        model_version="StockSelectionPolicy",
+                        logits={symbol: logit for symbol, _, logit in scored},
                     )
+                    scored_symbols = [symbol for symbol, _, _ in scored]
+                    if self.config.exposure_mode == "learned":
+                        exposure_logits = self.model.forward_exposure_logits(context)
+                        supported_count = min(
+                            self.config.number_stocks, len(scored_symbols)
+                        )
+                        exposure_slots = int(
+                            torch.argmax(
+                                exposure_logits[: supported_count + 1]
+                            ).item()
+                        )
+                        selection = select_exposure(
+                            prediction,
+                            scored_symbols,
+                            exposure_slots=exposure_slots,
+                            number_stocks=self.config.number_stocks,
+                            decision_date=decision.fill_date,
+                            fill_date=decision.fill_date,
+                            exposure_probability=float(
+                                torch.softmax(
+                                    exposure_logits[: supported_count + 1], dim=0
+                                )[exposure_slots].detach().cpu()
+                            ),
+                        )
+                    else:
+                        selection = select_probabilities(
+                            prediction,
+                            scored_symbols,
+                            minimum_selection_probability=minimum_selection_probability,
+                            number_stocks=self.config.number_stocks,
+                            decision_date=decision.fill_date,
+                            fill_date=decision.fill_date,
+                        )
                     selected_count = selection.selected_count
                     selected_counts.append(selected_count)
                     if not selected_count:
@@ -761,6 +955,12 @@ class ReinforceTrainer:
                 )
             ),
             "all_cash_decisions": all_cash_decisions,
+            "mean_exposure_slots": (
+                float(np.mean(selected_counts)) if selected_counts else 0.0
+            ),
+            "partial_cash_decisions": sum(
+                0 < count < self.config.number_stocks for count in selected_counts
+            ),
         }
 
     def _combine_losses(self, values: Sequence[LossBreakdown]) -> LossBreakdown:
@@ -778,6 +978,33 @@ class ReinforceTrainer:
             relative_ranking_loss=torch.stack(
                 [item.relative_ranking_loss for item in values]
             ).mean(),
+            exposure_policy_gradient=torch.stack(
+                [item.exposure_policy_gradient for item in values]
+            ).mean(),
+            exposure_entropy=torch.stack(
+                [item.exposure_entropy for item in values]
+            ).mean(),
+            stock_policy_gradient=torch.stack(
+                [item.stock_policy_gradient for item in values]
+            ).mean(),
+            mean_exposure_slots=float(
+                np.mean([item.mean_exposure_slots for item in values])
+            ),
+            all_cash_action_fraction=float(
+                np.mean([item.all_cash_action_fraction for item in values])
+            ),
+            exposure_action_counts=tuple(
+                sum(
+                    item.exposure_action_counts[index]
+                    if index < len(item.exposure_action_counts)
+                    else 0
+                    for item in values
+                )
+                for index in range(self.config.number_stocks + 1)
+            ),
+            exposure_head_gradient_norm=float(
+                np.mean([item.exposure_head_gradient_norm for item in values])
+            ),
         )
 
     def checkpoint(self) -> dict[str, object]:
@@ -794,7 +1021,7 @@ class ReinforceTrainer:
             return value
 
         return {
-            "format_version": 1,
+            "format_version": 2,
             "config": asdict(self.config),
             "model_state_dict": {
                 key: value.detach().cpu() for key, value in self.model.state_dict().items()
@@ -843,7 +1070,10 @@ class ReinforceTrainer:
         self.model.load_state_dict(model_state, strict=True)
         if not inference_only:
             self.optimizer.load_state_dict(optimizer_state)
-            self.baseline = float(payload.get("baseline", 0.0))
+            baseline = payload.get("baseline", 0.0)
+            if not isinstance(baseline, (int, float)):
+                raise ValueError("checkpoint baseline is invalid")
+            self.baseline = float(baseline)
         normalizer = payload.get("normalizer")
         if normalizer is None:
             self.normalizer = None

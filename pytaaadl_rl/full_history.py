@@ -1210,6 +1210,7 @@ def _simulate_full_history(
     bh_cash = config.costs.initial_account_value
     bh_shares: dict[str, float] = {}
     prior_turnover = 0.0
+    prior_exposure_slots = 0
     dates = [panel.dates[start - 1]]
     traded_values = [config.costs.initial_account_value]
     bh_values = [config.costs.initial_account_value]
@@ -1220,6 +1221,7 @@ def _simulate_full_history(
             decision_index, eligible = eligible_by_fill[index]
             decision_date = panel.dates[decision_index]
             fill_date = panel.dates[index]
+            executable_traded: tuple[str, ...] = ()
             if len(eligible) >= 15:
                 executable_traded = tuple(
                     symbol
@@ -1294,6 +1296,37 @@ def _simulate_full_history(
                 "decision_date": decision_date.isoformat(), "fill_date": fill_date.isoformat(),
                 "bh_candidates": len(eligible), "bh_holdings": len(bh_shares),
                 "traded_symbols": list(traded.shares),
+                "exposure_slots": selection.selected_count,
+                "cash_slots": selection.cash_slots,
+                "desired_cash_weight": selection.cash_weight,
+                "desired_stock_weight": selection.selected_count
+                / config.strategy.number_stocks,
+                "actual_cash_weight": (
+                    float(t_result.residual_cash / t_result.account_value_after)
+                    if t_result.account_value_after
+                    else None
+                ),
+                "actual_stock_weight": (
+                    float(
+                        (
+                            t_result.account_value_after - t_result.residual_cash
+                        )
+                        / t_result.account_value_after
+                    )
+                    if t_result.account_value_after
+                    else None
+                ),
+                "previous_exposure_slots": prior_exposure_slots,
+                "exposure_change": selection.selected_count - prior_exposure_slots,
+                "exposure_probability": selection.exposure_probability,
+                "exposure_entropy": selection.exposure_entropy,
+                "turnover": t_result.turnover,
+                "gross_traded_notional": t_result.gross_traded_notional,
+                "costs": t_result.costs,
+                "account_value_before": t_result.account_value_before,
+                "account_value_after": t_result.account_value_after,
+                "status": t_result.status,
+                "ineligible_count": len(eligible) - len(executable_traded),
                 "eligible_probabilities": (
                     dict(selection.eligible_probabilities)
                     if selection.eligible_probabilities is not None else {}
@@ -1304,6 +1337,7 @@ def _simulate_full_history(
                 ),
                 "start_index": len(dates) - 1,
             })
+            prior_exposure_slots = selection.selected_count
         t_marks = prices.resolve(
             index, traded.shares,
             portfolio="traded", purpose="mark", allow_bridge=index not in eligible_by_fill,

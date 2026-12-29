@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "splits": [
+    {
+      "id": "01",
+      "train_start_year": 2004,
+      "train_end_year": 2006,
+      "val_start_year": 2007,
+      "val_end_year": 2023
+    },
+    {
+      "id": "02",
+      "train_start_year": 2004,
+      "train_end_year": 2008,
+      "val_start_year": 2009,
+      "val_end_year": 2023
+    },
+    {
+      "id": "03",
+      "train_start_year": 2004,
+      "train_end_year": 2010,
+      "val_start_year": 2011,
+      "val_end_year": 2023
+    },
+    {
+      "id": "04",
+      "train_start_year": 2004,
+      "train_end_year": 2012,
+      "val_start_year": 2013,
+      "val_end_year": 2023
+    },
+    {
+      "id": "05",
+      "train_start_year": 2004,
+      "train_end_year": 2014,
+      "val_start_year": 2015,
+      "val_end_year": 2023
+    }
+  ]
+}

@@ -30,10 +30,16 @@ class CausalConv1d(nn.Conv1d):
 class StockSelectionPolicy(nn.Module):
     """Shared temporal encoder for independently scored eligible stocks."""
 
-    def __init__(self, convolution_mode: str = "causal") -> None:
+    def __init__(
+        self,
+        convolution_mode: str = "causal",
+        number_stocks: int | None = None,
+    ) -> None:
         super().__init__()
         if convolution_mode not in {"causal", "same"}:
             raise ValueError("convolution_mode must be 'causal' or 'same'")
+        if number_stocks is not None and number_stocks < 1:
+            raise ValueError("number_stocks must be positive")
         convolution = CausalConv1d if convolution_mode == "causal" else nn.Conv1d
         first_padding = 0 if convolution_mode == "causal" else 2
         second_padding = 0 if convolution_mode == "causal" else 1
@@ -48,6 +54,12 @@ class StockSelectionPolicy(nn.Module):
         self.stock_projection = nn.Sequential(nn.Linear(16, 16), nn.ReLU())
         self.global_projection = nn.Sequential(nn.Linear(3, 4), nn.ReLU())
         self.probability_head = nn.Linear(20, 1)
+        self.number_stocks = number_stocks
+        self.exposure_head = (
+            nn.Linear(4, number_stocks + 1)
+            if number_stocks is not None
+            else None
+        )
 
     def forward(
         self,
@@ -93,12 +105,32 @@ class StockSelectionPolicy(nn.Module):
             torch.cat((stock_representation, global_representation), dim=-1)
         ).squeeze(-1)
 
+    def forward_exposure_logits(self, global_context: Tensor) -> Tensor:
+        """Return logits for allowed portfolio exposure levels."""
+        if self.exposure_head is None:
+            raise RuntimeError("model has no learned exposure head")
+        if global_context.ndim == 2 and global_context.shape[0] == 1:
+            global_context = global_context.squeeze(0)
+        if global_context.shape != (3,):
+            raise ValueError("global_context must have shape (3,)")
+        representation = self.global_projection(
+            global_context.to(
+                device=self.exposure_head.weight.device,
+                dtype=self.exposure_head.weight.dtype,
+            )
+        ).reshape(1, 4)
+        return self.exposure_head(representation).squeeze(0)
+
 
 @dataclass(frozen=True, slots=True)
 class SampledAction:
     ordered_indexes: tuple[int, ...]
     ordered_probabilities: tuple[float, ...]
     log_probability: Tensor
+    exposure_slots: int = 0
+    exposure_log_probability: Tensor | None = None
+    stock_log_probability: Tensor | None = None
+    exposure_probability: float | None = None
 
     @property
     def selected_indexes(self) -> tuple[int, ...]:
@@ -106,6 +138,8 @@ class SampledAction:
 
     @property
     def all_cash(self) -> bool:
+        if self.exposure_log_probability is not None:
+            return self.exposure_slots == 0
         return not self.ordered_indexes
 
 
@@ -160,6 +194,74 @@ def sample_plackett_luce(
         tuple(sampled),
         tuple(ordered_probabilities),
         torch.stack(log_parts).sum(),
+    )
+
+
+def sample_portfolio_action(
+    probabilities: Tensor,
+    exposure_logits: Tensor,
+    *,
+    number_stocks: int,
+    minimum_exposure_probability: float = 0.0,
+    minimum_weight: float = MINIMUM_PL_WEIGHT,
+    generator: torch.Generator | None = None,
+) -> SampledAction:
+    """Sample an exposure level and its conditional no-replacement stocks."""
+    if probabilities.ndim != 1:
+        raise ValueError("probabilities must be one-dimensional")
+    if exposure_logits.ndim != 1 or exposure_logits.numel() != number_stocks + 1:
+        raise ValueError("exposure_logits must contain K+1 values")
+    if number_stocks < 1:
+        raise ValueError("number_stocks must be positive")
+    if not 0.0 <= minimum_exposure_probability <= 1.0:
+        raise ValueError("minimum_exposure_probability must be in [0, 1]")
+    if not torch.isfinite(probabilities).all() or not torch.isfinite(
+        exposure_logits
+    ).all():
+        raise RuntimeError("portfolio action inputs must be finite")
+    if not isfinite(minimum_weight) or minimum_weight <= 0:
+        raise ValueError("minimum_weight must be finite and positive")
+    allowed_count = min(number_stocks, probabilities.numel())
+    exposure_weights = torch.softmax(exposure_logits[: allowed_count + 1], dim=0)
+    exposure_weights = exposure_weights.clamp_min(minimum_exposure_probability)
+    exposure_weights = exposure_weights / exposure_weights.sum()
+    local_exposure = torch.multinomial(
+        exposure_weights, 1, generator=generator
+    )[0]
+    exposure_slots = int(local_exposure.item())
+    exposure_log_probability = (
+        torch.log(exposure_weights[local_exposure])
+    )
+    if exposure_slots == 0:
+        stock_log_probability = probabilities.sum() * 0.0
+        return SampledAction(
+            (),
+            (),
+            exposure_log_probability,
+            exposure_slots=0,
+            exposure_log_probability=exposure_log_probability,
+            stock_log_probability=stock_log_probability,
+            exposure_probability=float(exposure_weights[0].detach().item()),
+        )
+    stock_action = sample_plackett_luce(
+        probabilities,
+        number_stocks=exposure_slots,
+        minimum_selection_probability=0.0,
+        minimum_weight=minimum_weight,
+        generator=generator,
+    )
+    if len(stock_action.ordered_indexes) != exposure_slots:
+        raise RuntimeError("eligible stock support cannot fulfill sampled exposure")
+    return SampledAction(
+        stock_action.ordered_indexes,
+        stock_action.ordered_probabilities,
+        exposure_log_probability + stock_action.log_probability,
+        exposure_slots=exposure_slots,
+        exposure_log_probability=exposure_log_probability,
+        stock_log_probability=stock_action.log_probability,
+        exposure_probability=float(
+            exposure_weights[local_exposure].detach().item()
+        ),
     )
 
 

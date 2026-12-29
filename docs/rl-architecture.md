@@ -19,6 +19,14 @@ implemented behavior; place historical reasoning and unimplemented proposals in
 - The deterministic inference path uses clipped raw logits as the configured
   selection score and ranks qualifying stocks by the unclipped logits. Equal
   logits use symbol order.
+- The optional `exposure_mode = "learned"` scenario adds a global-context
+  categorical head for 0 through `number_stocks` active slots. Its stochastic
+  joint action and deterministic decoder give all-cash and partial-cash
+  exposure the same action support. The default remains `"fixed"` and
+  preserves the legacy stock-only model state and checkpoint shape.
+- Learned-exposure scenario artifacts add `epoch-metrics.csv`,
+  `decision-metrics.csv`, fixed bull/neutral/bear regime metrics, and
+  exposure-aware full-history overlays under the external run directory.
 - Training is multi-seed and saves every epoch. The best calibration checkpoint
   is the default inference checkpoint; a separate best development checkpoint
   is retained for comparison.
@@ -207,15 +215,18 @@ Implemented:
 - cost-aware monthly log-return rewards and an episode-level Sharpe/Sortino
   bonus;
 - adaptive threshold labels and risk-aware checkpoint ranking; and
-- chronological validation windows, withheld stocks, and a locked holdout.
+- chronological validation windows, withheld stocks, and a locked holdout;
+- optional learnable all-cash and partial-exposure actions with a shared
+  stock-ranking path; and
+- preregistered scenario configuration, fixed-regime epoch reporting, and
+  exposure-aware artifact plots when `regime_windows_path` is configured.
 
 Not implemented:
 
-- a separately learnable cash or partial-exposure action;
 - market-wide trend, breadth, volatility, drawdown, or regime context for an
   exposure decision;
-- stock-versus-cash targets, bounded-drawdown reward penalties, or attention
-  encoders.
+- stock-versus-cash targets, bounded-drawdown reward penalties, attention
+  encoders, or true short accounting.
 
 Read `docs/plans/` before treating bear-market protection, cash/exposure
 learning, or capped Sortino proposals as current behavior.

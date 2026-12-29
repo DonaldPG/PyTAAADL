@@ -19,6 +19,7 @@ from .environment import AccountingError
 from .evaluation import BASELINES, evaluate_run, recommend, report_run, run_baseline
 from .environment import PortfolioState
 from .experiments import complete_years, train_run
+from .scenario_reporting import compare_scenario_runs
 
 
 class CLIError(Exception):
@@ -101,6 +102,15 @@ def build_parser() -> argparse.ArgumentParser:
     samples.add_argument("--count", required=True, type=int)
     samples.add_argument("--output", required=True, type=Path)
     samples.set_defaults(handler=_sample_configs)
+
+    comparison = commands.add_parser(
+        "compare-exposure",
+        help="compare paired fixed-control and learned-exposure run metrics",
+    )
+    comparison.add_argument("--control-run-dir", required=True, type=Path)
+    comparison.add_argument("--candidate-run-dir", required=True, type=Path)
+    comparison.add_argument("--output", required=True, type=Path)
+    comparison.set_defaults(handler=_compare_exposure)
     return parser
 
 
@@ -233,6 +243,14 @@ def _sample_configs(args: argparse.Namespace) -> dict[str, Any]:
         write_config_toml(sampled, destination)
         created.append(str(destination))
     return {"count": len(created), "configs": created}
+
+
+def _compare_exposure(args: argparse.Namespace) -> dict[str, Any]:
+    return compare_scenario_runs(
+        args.control_run_dir,
+        args.candidate_run_dir,
+        args.output,
+    )
 
 
 def _emit(value: dict[str, Any], command: str, run_id: str | None) -> None:

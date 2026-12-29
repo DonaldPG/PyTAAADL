@@ -2,7 +2,8 @@
 
 - Date: 2026-12-03
 - Updated: 2026-12-28
-- Status: approved planning baseline; implementation not approved or started
+- Status: approved planning baseline; core implementation completed on
+  `experiment/learnable-exposure`; paired training not started
 - Selected scenario: learnable cash and partial portfolio exposure
 - Implementation plan:
   [2026-12-04 bear-market downside learning plan](./2026-12-04__bear-market-downside-learning-plan.md)

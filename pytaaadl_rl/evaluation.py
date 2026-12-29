@@ -47,6 +47,7 @@ from .features import (
 from .selection import (
     ProbabilityPrediction,
     Selection,
+    select_exposure,
     select_probabilities,
 )
 from .splits import PseudoPricePanel, _segment_permission_array
@@ -106,6 +107,36 @@ def account_metrics(
         "monthly_returns": monthly.tolist(),
         "all_cash_decisions": sum(
             result.status == "ALL_CASH" for result in results
+        ),
+        "partial_cash_decisions": sum(
+            0 < result.selection.selected_count
+            < result.selection.number_stocks
+            for result in results
+        ),
+        "mean_exposure": float(
+            np.mean(
+                [
+                    result.selection.selected_count
+                    / result.selection.number_stocks
+                    for result in results
+                ]
+            )
+        ),
+        "exposure_churn": float(
+            np.mean(
+                [
+                    abs(
+                        current.selection.selected_count
+                        - previous.selection.selected_count
+                    )
+                    / current.selection.number_stocks
+                    for previous, current in zip(
+                        results, results[1:], strict=False
+                    )
+                ]
+            )
+            if len(results) > 1
+            else 0.0
         ),
         "account_values": values.tolist(),
     }
@@ -199,13 +230,42 @@ def _predict_selection(
         for symbol, value in prediction.probabilities.items()
         if symbol in requested_symbols
     }
+    prediction = ProbabilityPrediction(
+        scoped,
+        model_version="StockSelectionPolicy",
+        run_version="checkpoint",
+        logits={symbol: raw_logits[symbol] for symbol in scoped},
+    )
+    if config.training.exposure_mode == "learned":
+        exposure_logits = trainer.model.forward_exposure_logits(
+            context.to(trainer.device)
+        )
+        supported_count = min(config.strategy.number_stocks, len(eligible_symbols))
+        exposure_slots = int(
+            torch.argmax(exposure_logits[: supported_count + 1]).item()
+        )
+        exposure_distribution = torch.softmax(
+            exposure_logits[: supported_count + 1], dim=0
+        )
+        return select_exposure(
+            prediction,
+            eligible_symbols,
+            exposure_slots=exposure_slots,
+            number_stocks=config.strategy.number_stocks,
+            decision_date=decision_date,
+            fill_date=fill_date,
+            exposure_probability=float(
+                exposure_distribution[exposure_slots].detach().cpu()
+            ),
+            exposure_entropy=float(
+                (
+                    -exposure_distribution
+                    * torch.log(exposure_distribution)
+                ).sum().detach().cpu()
+            ),
+        )
     return select_probabilities(
-        ProbabilityPrediction(
-            scoped,
-            model_version="StockSelectionPolicy",
-            run_version="checkpoint",
-            logits={symbol: raw_logits[symbol] for symbol in scoped},
-        ),
+        prediction,
         eligible_symbols,
         minimum_selection_probability=config.strategy.minimum_selection_probability,
         number_stocks=config.strategy.number_stocks,
@@ -286,7 +346,15 @@ def prepare_progress_backtests(
         eligibility_function=lambda index: eligible_basket[panel.dates[index]],
         **common,
     )
-    return decisions, _progress_metrics(basket_results, config.costs.initial_account_value)
+    metrics = _progress_metrics(
+        basket_results, config.costs.initial_account_value
+    )
+    from .scenario_reporting import development_regime_metrics
+
+    metrics["regime_metrics"] = development_regime_metrics(
+        basket_results, config
+    )
+    return decisions, metrics
 
 
 def _progress_metrics(results: Sequence[StepResult], initial_value: float) -> dict[str, Any]:
@@ -300,10 +368,13 @@ def _progress_metrics(results: Sequence[StepResult], initial_value: float) -> di
     downside_deviation = (
         float(np.sqrt(np.mean(np.square(downside)))) if downside.size else 0.0
     )
+    all_values = np.concatenate(([initial_value], values))
+    drawdown = all_values / np.maximum.accumulate(all_values) - 1.0
     return {
         "first_fill_date": results[0].selection.fill_date.isoformat(),
         "last_fill_date": results[-1].selection.fill_date.isoformat(),
         "terminal_account_value": float(values[-1]),
+        "cumulative_return": float(values[-1] / initial_value - 1.0),
         "sharpe_ratio": (
             float(monthly_returns.mean() / std * sqrt(12.0)) if std else None
         ),
@@ -312,9 +383,51 @@ def _progress_metrics(results: Sequence[StepResult], initial_value: float) -> di
             if downside_deviation
             else None
         ),
+        "maximum_drawdown": float(drawdown.min()),
+        "average_drawdown": float(drawdown.mean()),
+        "monthly_cvar_5": (
+            float(
+                np.sort(monthly_returns)[
+                    : max(1, int(np.ceil(monthly_returns.size * 0.05)))
+                ].mean()
+            )
+            if monthly_returns.size
+            else None
+        ),
+        "negative_month_fraction": float(
+            np.mean(monthly_returns < 0)
+            if monthly_returns.size
+            else 0.0
+        ),
         "monthly_returns": monthly_returns.tolist(),
         "execution_data_unavailable": sum(
             item.status == "EXECUTION_DATA_UNAVAILABLE" for item in results
+        ),
+        "mean_exposure": float(
+            np.mean(
+                [
+                    (
+                        getattr(item.selection, "selected_count", 0)
+                        / getattr(item.selection, "number_stocks", 1)
+                    )
+                    for item in results
+                ]
+            )
+        ),
+        "all_cash_decisions": sum(
+            getattr(item.selection, "all_cash", False) for item in results
+        ),
+        "partial_cash_decisions": sum(
+            0
+            < getattr(item.selection, "selected_count", 0)
+            < getattr(item.selection, "number_stocks", 0)
+            for item in results
+        ),
+        "average_turnover": float(
+            np.mean([getattr(item, "turnover", 0.0) for item in results])
+        ),
+        "cumulative_costs": float(
+            getattr(getattr(results[-1], "state", None), "cumulative_costs", 0.0)
         ),
     }
 
@@ -351,7 +464,11 @@ def progress_policy_backtest(
         lookback_sessions=config.strategy.lookback_sessions,
         eligibility_function=lambda index: decisions[panel.dates[index]].eligible_symbols,
     )
-    return _progress_metrics(results, config.costs.initial_account_value)
+    metrics = _progress_metrics(results, config.costs.initial_account_value)
+    from .scenario_reporting import development_regime_metrics
+
+    metrics["regime_metrics"] = development_regime_metrics(results, config)
+    return metrics
 
 
 def evaluate_run(

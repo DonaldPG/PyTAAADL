@@ -14,6 +14,7 @@ from pytaaadl_rl.policy import (
     CausalConv1d,
     StockSelectionPolicy,
     plackett_luce_log_probability,
+    sample_portfolio_action,
     sample_plackett_luce,
 )
 from pytaaadl_rl.training import (
@@ -203,6 +204,154 @@ def test_policy_supports_causal_and_same_padding_modes() -> None:
     assert same(features, context).shape == (3,)
     assert causal.convolution_mode == "causal"
     assert same.convolution_mode == "same"
+
+
+def test_policy_exposure_head_is_opt_in_and_backward_compatible() -> None:
+    fixed = StockSelectionPolicy()
+    learned = StockSelectionPolicy(number_stocks=3)
+    context = torch.tensor([0.4, 0.8, 0.1])
+
+    with pytest.raises(RuntimeError, match="no learned exposure head"):
+        fixed.forward_exposure_logits(context)
+    assert learned.forward_exposure_logits(context).shape == (4,)
+    assert not any("exposure_head" in name for name in fixed.state_dict())
+
+
+def test_joint_portfolio_action_supports_zero_partial_and_full_exposure() -> None:
+    probabilities = torch.tensor([0.2, 0.4, 0.6, 0.8])
+
+    for chosen in range(4):
+        exposure_logits = torch.full((4,), -1000.0)
+        exposure_logits[chosen] = 1000.0
+        action = sample_portfolio_action(
+            probabilities,
+            exposure_logits,
+            number_stocks=3,
+            generator=torch.Generator().manual_seed(7),
+        )
+        assert action.exposure_slots == chosen
+        assert len(action.ordered_indexes) == chosen
+        assert action.exposure_log_probability is not None
+        assert action.stock_log_probability is not None
+        torch.testing.assert_close(
+            action.log_probability,
+            action.exposure_log_probability + action.stock_log_probability,
+        )
+        assert torch.isfinite(action.log_probability)
+    assert sample_portfolio_action(
+        probabilities,
+        torch.tensor([1000.0, -1000.0, -1000.0, -1000.0]),
+        number_stocks=3,
+    ).all_cash
+
+
+def test_joint_portfolio_action_masks_exposure_above_support() -> None:
+    action = sample_portfolio_action(
+        torch.tensor([0.7, 0.8]),
+        torch.tensor([0.0, 0.0, 0.0, 0.0]),
+        number_stocks=3,
+        generator=torch.Generator().manual_seed(5),
+    )
+
+    assert action.exposure_slots <= 2
+    assert len(action.ordered_indexes) == action.exposure_slots
+
+
+def test_learned_exposure_all_cash_has_policy_gradient_and_checkpoint() -> None:
+    config = TrainingConfig(
+        seed=13,
+        batch_size=2,
+        number_stocks=2,
+        probability_loss_weight=0.0,
+        relative_score_weight=0.0,
+        l2_weight=0.0,
+        risk_adjusted_objective_weight=0.0,
+        exposure_mode="learned",
+        exposure_entropy_weight=0.01,
+    )
+    trainer = ReinforceTrainer(
+        StockSelectionPolicy(number_stocks=2), config
+    )
+    decisions = tuple(
+        TrainingDecision(
+            stock_features=torch.tensor(
+                [[[value] * 9, [value + 1] * 9]], dtype=torch.float32
+            ).repeat(2, 1, 1),
+            global_context=torch.tensor([value, 1.0, value / 2]),
+            labels=torch.zeros(2),
+            label_mask=torch.zeros(2, dtype=torch.bool),
+            reward=reward,
+        )
+        for value, reward in ((0.2, 0.05), (0.8, -0.01))
+    )
+    from pytaaadl_rl import training
+
+    original = training.sample_portfolio_action
+
+    def all_cash(probabilities, exposure_logits, **kwargs):
+        del kwargs
+        log_probability = torch.log_softmax(exposure_logits, dim=0)[0]
+        zero = probabilities.sum() * 0.0
+        return training.SampledAction(
+            (),
+            (),
+            log_probability,
+            exposure_slots=0,
+            exposure_log_probability=log_probability,
+            stock_log_probability=zero,
+            exposure_probability=float(
+                torch.softmax(exposure_logits, dim=0)[0].detach()
+            ),
+        )
+
+    training.sample_portfolio_action = all_cash
+    try:
+        result = trainer.train_episodes((decisions,))
+    finally:
+        training.sample_portfolio_action = original
+    assert result.all_cash_action_fraction == 1.0
+    assert torch.isfinite(result.exposure_policy_gradient)
+    assert result.exposure_head_gradient_norm > 0.0
+    restored = ReinforceTrainer(
+        StockSelectionPolicy(number_stocks=2), config
+    )
+    restored.load_checkpoint(trainer.checkpoint())
+    assert restored.checkpoint_hash() == trainer.checkpoint_hash()
+
+
+def test_learned_calibration_uses_argmax_exposure(monkeypatch) -> None:
+    config = TrainingConfig(
+        seed=4,
+        number_stocks=2,
+        exposure_mode="learned",
+    )
+    trainer = ReinforceTrainer(
+        StockSelectionPolicy(number_stocks=2), config
+    )
+    monkeypatch.setattr(
+        trainer.model,
+        "forward_logits",
+        lambda features, context: torch.tensor([0.9, 0.1]),
+    )
+    monkeypatch.setattr(
+        trainer.model,
+        "forward_exposure_logits",
+        lambda context: torch.tensor([-20.0, 0.0, 20.0]),
+    )
+    decision = TrainingDecision(
+        stock_features=torch.zeros(2, 4, 9),
+        global_context=torch.zeros(3),
+        labels=torch.zeros(2),
+        label_mask=torch.zeros(2, dtype=torch.bool),
+        reward=0.0,
+    )
+
+    metrics = trainer.evaluate_calibration(
+        ((decision,),), minimum_selection_probability=0.99
+    )
+
+    assert metrics["mean_exposure_slots"] == 2.0
+    assert metrics["all_cash_decisions"] == 0
 
 
 def test_plackett_luce_exact_probability_and_strict_threshold() -> None:

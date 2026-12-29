@@ -66,6 +66,8 @@ class Selection:
     number_stocks: int
     eligible_probabilities: Mapping[str, float] | None = None
     eligible_logits: Mapping[str, float] | None = None
+    exposure_probability: float | None = None
+    exposure_entropy: float | None = None
 
     def __post_init__(self) -> None:
         if self.number_stocks < 1:
@@ -148,6 +150,17 @@ class Selection:
                     raise MarketDataError("desired shares must be nonnegative integers")
                 desired[normalized_symbol] = normalized_quantity
             object.__setattr__(self, "desired_integer_shares", MappingProxyType(desired))
+        for name in ("exposure_probability", "exposure_entropy"):
+            value = getattr(self, name)
+            if value is not None and (not isfinite(value) or value < 0):
+                raise MarketDataError(
+                    f"{name} must be finite and nonnegative"
+                )
+        if (
+            self.exposure_probability is not None
+            and self.exposure_probability > 1
+        ):
+            raise MarketDataError("exposure_probability must be in [0, 1]")
 
     @property
     def symbols(self) -> tuple[str, ...]:
@@ -207,4 +220,57 @@ def select_probabilities(
         number_stocks=number_stocks,
         eligible_probabilities=prediction.probabilities,
         eligible_logits=prediction.logits,
+    )
+
+
+def select_exposure(
+    prediction: ProbabilityPrediction,
+    eligible_symbols: Sequence[str],
+    *,
+    exposure_slots: int,
+    number_stocks: int = 7,
+    decision_date: date | None = None,
+    fill_date: date | None = None,
+    exposure_probability: float | None = None,
+    exposure_entropy: float | None = None,
+) -> Selection:
+    """Decode a fixed exposure count and rank eligible stocks by raw logit."""
+    if prediction.logits is None:
+        raise MarketDataError("learned exposure selection requires raw logits")
+    if number_stocks < 1:
+        raise ValueError("number_stocks must be positive")
+    if exposure_slots < 0 or exposure_slots > number_stocks:
+        raise ValueError("exposure_slots must be between zero and number_stocks")
+    eligible = tuple(sorted(canonical_symbol(symbol) for symbol in eligible_symbols))
+    if len(eligible) != len(set(eligible)):
+        raise MarketDataError("eligible symbols contain duplicates")
+    missing = sorted(set(eligible) - set(prediction.probabilities))
+    extra = sorted(set(prediction.probabilities) - set(eligible))
+    if missing:
+        raise MarketDataError(f"missing probability predictions for {', '.join(missing)}")
+    if extra:
+        raise MarketDataError(f"probabilities include ineligible symbols: {', '.join(extra)}")
+    selected_count = min(exposure_slots, len(eligible))
+    if selected_count != exposure_slots:
+        raise MarketDataError(
+            "learned exposure slots exceed executable stock support"
+        )
+    ranked = sorted(eligible, key=lambda symbol: (-prediction.logits[symbol], symbol))
+    symbols = tuple(ranked[:selected_count])
+    return Selection(
+        ordered_symbols=symbols,
+        selected_count=selected_count,
+        probabilities=tuple(prediction.probabilities[symbol] for symbol in symbols),
+        conceptual_slot_weights=tuple(1.0 / number_stocks for _ in symbols),
+        cash_slots=number_stocks - selected_count,
+        cash_weight=(number_stocks - selected_count) / number_stocks,
+        desired_integer_shares=None,
+        decision_date=decision_date,
+        fill_date=fill_date,
+        status="ALL_CASH" if selected_count == 0 else "SELECTED",
+        number_stocks=number_stocks,
+        eligible_probabilities=prediction.probabilities,
+        eligible_logits=prediction.logits,
+        exposure_probability=exposure_probability,
+        exposure_entropy=exposure_entropy,
     )

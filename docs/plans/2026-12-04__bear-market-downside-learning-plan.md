@@ -2,13 +2,36 @@
 
 - Date: 2026-12-04
 - Updated: 2026-12-28
-- Status: agent-ready specification; implementation not started
+- Status: core implementation complete on the scenario branch; paired training
+  and locked-holdout evaluation not run
 - Branch: `experiment/learnable-exposure`, created directly from `main`
 - Related decision:
   [bear-market training strategy decision](./2026-12-03__bear-market-training-strategies.md)
 - Scenario count: one
 - Short-only role: inverse-return indicator/overlay only, never a true short
   account or promoted short profit
+
+## Implementation status (2026-12-28)
+
+Implemented on `experiment/learnable-exposure`:
+
+- backward-compatible learned/fixed exposure configuration;
+- `K + 1` exposure head and joint stochastic action;
+- all-cash and partial-exposure REINFORCE credit;
+- deterministic argmax exposure inference with legacy fixed-mode preservation;
+- integer-share accounting integration and checkpoint compatibility;
+- development-validation-only fixed-regime metrics;
+- exploratory full-history metrics explicitly namespaced `exploratory_*`;
+- `epoch-metrics.csv`, `decision-metrics.csv`, and paired comparison output;
+- exposure/regime backtest plots and all-epoch overlays; and
+- `compare-exposure` CLI support plus focused and full test coverage.
+
+Not performed:
+
+- the five full paired development runs;
+- checkpoint promotion;
+- locked-holdout evaluation; or
+- a final economic assessment.
 
 ## Goal
 

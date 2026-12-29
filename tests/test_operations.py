@@ -168,6 +168,58 @@ def test_relative_score_config_defaults_round_trips_and_is_strict(tmp_path) -> N
             load_config(source)
 
 
+def test_exposure_config_defaults_round_trip_and_validate(tmp_path) -> None:
+    config = _config(tmp_path)
+    assert config.training.exposure_mode == "fixed"
+    assert config.training.exposure_entropy_weight == 0.01
+    assert config.artifacts.regime_windows_path is None
+    regime_path = tmp_path / "regimes.json"
+    regime_path.write_text('{"schema_version": 1}')
+    enabled = replace(
+        config,
+        training=replace(
+            config.training,
+            exposure_mode="learned",
+            exposure_policy_weight=2.0,
+        ),
+        artifacts=replace(config.artifacts, regime_windows_path=regime_path),
+    )
+    destination = tmp_path / "round-trip.toml"
+    write_config_toml(enabled, destination)
+    loaded = load_config(destination)
+    assert loaded.training.exposure_mode == "learned"
+    assert loaded.training.exposure_policy_weight == 2.0
+    assert loaded.artifacts.regime_windows_path == regime_path
+
+    source = tmp_path / "invalid.toml"
+    for text, match in (
+        ('[training]\nexposure_mode = "unknown"\n', "fixed or learned"),
+        ("[training]\nexposure_entropy_weight = -1\n", "nonnegative"),
+        ("[training]\nexposure_minimum_probability = 2\n", "in \\[0, 1\\]"),
+        (
+            '[artifacts]\nregime_windows_path = "missing.json"\n',
+            "existing file",
+        ),
+    ):
+        source.write_text(text)
+        with pytest.raises(ConfigError, match=match):
+            load_config(source)
+
+    old_payload = config_dict(enabled)
+    for name in (
+        "exposure_mode",
+        "exposure_entropy_weight",
+        "exposure_policy_weight",
+        "exposure_inference_mode",
+        "exposure_minimum_probability",
+    ):
+        old_payload["training"].pop(name)
+    old_payload["artifacts"].pop("regime_windows_path")
+    restored = config_from_dict(old_payload)
+    assert restored.training.exposure_mode == "fixed"
+    assert restored.artifacts.regime_windows_path is None
+
+
 def test_backtest_preprocessing_config_is_optional_and_strict(tmp_path):
     assert _config(tmp_path).data.preprocess_backtest_prices is True
     source = tmp_path / "plot.toml"

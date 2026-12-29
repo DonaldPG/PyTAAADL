@@ -75,6 +75,11 @@ class TrainingRuntimeConfig:
     adaptive_threshold_patience: int = 6
     adaptive_threshold_minimum: float = 0.0
     adaptive_threshold_maximum: float = 2.0
+    exposure_mode: str = "fixed"
+    exposure_entropy_weight: float = 0.01
+    exposure_policy_weight: float = 1.0
+    exposure_inference_mode: str = "argmax"
+    exposure_minimum_probability: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +90,7 @@ class ArtifactsConfig:
     epoch_backtest_plots: bool | str = "score"
     score_threshold_sharpe_gain_dd: tuple[float, float, float] = (1.65, 0.5, -0.0725)
     score_min_train_score: float = 0.5
+    regime_windows_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +125,7 @@ DEFAULTS = {
         "epoch_backtest_plots": "score",
         "score_threshold_sharpe_gain_dd": (1.65, 0.5, -0.0725),
         "score_min_train_score": 0.5,
+        "regime_windows_path": None,
     },
 }
 
@@ -142,9 +149,15 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
     expected = {
         item.name: item.type for item in fields(dataclass_type)
     }[name]
-    if name == "fixed_withheld_symbols_path" and value is None:
+    if name in {"fixed_withheld_symbols_path", "regime_windows_path"} and value is None:
         return None
-    if name in {"hdf5_path", "symbols_path", "fixed_withheld_symbols_path", "root"}:
+    if name in {
+        "hdf5_path",
+        "symbols_path",
+        "fixed_withheld_symbols_path",
+        "root",
+        "regime_windows_path",
+    }:
         if not isinstance(value, str):
             raise ConfigError(f"{section}.{name} must be a path string")
         return Path(value)
@@ -185,6 +198,8 @@ def _coerce_value(section: str, name: str, value: Any) -> Any:
         "convolution_mode",
         "risk_metric",
         "validation_lookback_policy",
+        "exposure_mode",
+        "exposure_inference_mode",
     }:
         if not isinstance(value, str) or not value:
             raise ConfigError(f"{section}.{name} must be a nonempty string")
@@ -294,6 +309,10 @@ def load_config(
             ).resolve()
         elif section == "artifacts":
             kwargs["root"] = (base / kwargs["root"]).resolve()
+            if kwargs["regime_windows_path"] is not None:
+                kwargs["regime_windows_path"] = (
+                    base / kwargs["regime_windows_path"]
+                ).resolve()
         coerced[section] = _SECTIONS[section](**kwargs)
     config = ExperimentConfig(**coerced)
     validate_config(config)
@@ -387,6 +406,26 @@ def validate_config(config: ExperimentConfig) -> None:
         raise ConfigError("risk_metric must be sortino or sharpe")
     if training.risk_adjusted_objective_weight < 0:
         raise ConfigError("risk_adjusted_objective_weight cannot be negative")
+    if training.exposure_mode not in {"fixed", "learned"}:
+        raise ConfigError("training.exposure_mode must be fixed or learned")
+    if training.exposure_inference_mode != "argmax":
+        raise ConfigError(
+            "training.exposure_inference_mode must be argmax"
+        )
+    for name, value in (
+        ("exposure_entropy_weight", training.exposure_entropy_weight),
+        ("exposure_policy_weight", training.exposure_policy_weight),
+        ("exposure_minimum_probability", training.exposure_minimum_probability),
+    ):
+        if not isfinite(value) or value < 0:
+            raise ConfigError(f"{name} must be finite and nonnegative")
+    if training.exposure_minimum_probability > 1:
+        raise ConfigError("exposure_minimum_probability must be in [0, 1]")
+    if (
+        config.artifacts.regime_windows_path is not None
+        and not config.artifacts.regime_windows_path.is_file()
+    ):
+        raise ConfigError("regime_windows_path must reference an existing file")
     if training.convolution_mode not in {"causal", "same"}:
         raise ConfigError("convolution_mode must be causal or same")
     if any(seed < 0 for seed in training.seeds) or training.seed < 0:

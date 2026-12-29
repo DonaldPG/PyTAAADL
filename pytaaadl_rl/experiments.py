@@ -22,6 +22,7 @@ from .artifacts import (
     append_event,
     atomic_torch_save,
     file_sha256,
+    git_revision,
     new_run,
     run_lock,
     save_manifest,
@@ -1015,6 +1016,17 @@ def train_run(
                 config.strategy.lookback_sessions,
             )
             manifest.split = split.metadata()
+            manifest.split["base_commit"] = git_revision("main")
+            manifest.metrics["scenario"] = {
+                "name": "learnable-exposure",
+                "branch": "experiment/learnable-exposure",
+                "base_commit": manifest.split["base_commit"],
+                "role": (
+                    "candidate"
+                    if config.training.exposure_mode == "learned"
+                    else "control"
+                ),
+            }
             manifest.split["validation_skipped_decisions"] = validation_skips
             if split.split_kind == "non_temporal_diagnostic":
                 manifest.split["warning"] = (
@@ -1029,6 +1041,12 @@ def train_run(
                 _best_beat_bh_key, combine_full_history_reports, format_full_history_summary_table,
                 prepare_full_history_inputs, report_full_history, split_overlay_masks,
                 write_full_history_csv,
+            )
+            from .scenario_reporting import (
+                write_scenario_decision_csv,
+                write_scenario_epoch_csv,
+                write_scenario_epoch_plot,
+                write_scenario_overlays,
             )
 
             print(
@@ -1065,6 +1083,13 @@ def train_run(
                 risk_metric=config.training.risk_metric,
                 risk_adjusted_objective_weight=(
                     config.training.risk_adjusted_objective_weight
+                ),
+                exposure_mode=config.training.exposure_mode,
+                exposure_entropy_weight=config.training.exposure_entropy_weight,
+                exposure_policy_weight=config.training.exposure_policy_weight,
+                exposure_inference_mode=config.training.exposure_inference_mode,
+                exposure_minimum_probability=(
+                    config.training.exposure_minimum_probability
                 ),
             )
             train_indexes = np.flatnonzero(train_mask)
@@ -1164,7 +1189,12 @@ def train_run(
                 }
                 seed_config = replace(trainer_config, seed=seed)
                 trainer = ReinforceTrainer(
-                    StockSelectionPolicy(config.training.convolution_mode),
+                    StockSelectionPolicy(
+                        config.training.convolution_mode,
+                        config.strategy.number_stocks
+                        if config.training.exposure_mode == "learned"
+                        else None,
+                    ),
                     seed_config,
                     normalizer=normalizer,
                 )
@@ -1396,6 +1426,50 @@ def train_run(
                             "probability_bce": float(last_loss.probability_bce),
                             "policy_gradient": float(last_loss.policy_gradient),
                             "grad_norm": last_loss.grad_norm,
+                            "relative_ranking_loss": float(
+                                getattr(
+                                    last_loss,
+                                    "relative_ranking_loss",
+                                    0.0,
+                                )
+                            ),
+                            "exposure_policy_gradient": float(
+                                getattr(
+                                    last_loss,
+                                    "exposure_policy_gradient",
+                                    0.0,
+                                )
+                            ),
+                            "stock_policy_gradient": float(
+                                getattr(
+                                    last_loss,
+                                    "stock_policy_gradient",
+                                    last_loss.policy_gradient,
+                                )
+                            ),
+                            "exposure_entropy": float(
+                                getattr(last_loss, "exposure_entropy", 0.0)
+                            ),
+                            "mean_exposure_slots": getattr(
+                                last_loss, "mean_exposure_slots", 0.0
+                            ),
+                            "all_cash_action_fraction": (
+                                getattr(
+                                    last_loss, "all_cash_action_fraction", 0.0
+                                )
+                            ),
+                            "exposure_action_counts": list(
+                                getattr(
+                                    last_loss,
+                                    "exposure_action_counts",
+                                    (),
+                                )
+                            ),
+                            "exposure_head_gradient_norm": (
+                                getattr(
+                                    last_loss, "exposure_head_gradient_norm", 0.0
+                                )
+                            ),
                         },
                         "policy_value_risk": value_risk,
                         "policy_value_risk_method": (
@@ -1403,6 +1477,8 @@ def train_run(
                             if config.training.risk_metric == "sortino"
                             else "value_times_sharpe"
                         ),
+                        "development_metrics": dict(policy_metrics),
+                        "development_benchmark": dict(benchmark_metrics),
                         "threshold_percent": current_threshold,
                         "next_threshold_percent": next_threshold,
                         "best_policy_risk": best_policy_risk,
@@ -1621,6 +1697,32 @@ def train_run(
                                 f"full-history report unavailable for epoch {epoch}: {report['reason']}"
                             )
                         reports[epoch] = report
+                        epoch_record = next(
+                            item
+                            for item in seed_records
+                            if int(item["epoch"]) == epoch
+                        )
+                        scenario_record = {
+                            **epoch_record,
+                            "best_development": epoch == development_epoch,
+                        }
+                        write_scenario_epoch_csv(
+                            run_dir,
+                            manifest.run_id,
+                            seed,
+                            report,
+                            scenario_record,
+                            config,
+                            manifest.to_dict(),
+                        )
+                        write_scenario_decision_csv(
+                            run_dir,
+                            manifest.run_id,
+                            seed,
+                            report,
+                            config,
+                        )
+                        write_scenario_epoch_plot(run_dir, report, config)
                         write_full_history_csv(
                             run_dir, manifest.run_id, seed, [report],
                             calibration_epoch, development_epoch, config=config,
@@ -1637,6 +1739,9 @@ def train_run(
                         )
                     history = reports[calibration_epoch]
                     development_history = reports[development_epoch]
+                    write_scenario_overlays(
+                        run_dir, reports, config, seed
+                    )
                     best_beat_bh_epoch = max(
                         reports, key=lambda epoch: _best_beat_bh_key(epoch, reports[epoch])
                     )
@@ -1753,7 +1858,9 @@ def train_run(
                 item["final_loss"] for item in seed_metrics.values()
                 if "final_loss" in item
             ]
+            scenario_metrics = manifest.metrics.get("scenario")
             manifest.metrics = {
+                **({"scenario": scenario_metrics} if scenario_metrics else {}),
                 "seed_metrics": seed_metrics,
                 "aggregate": {
                     "mean_final_loss": float(np.mean(final_losses)) if final_losses else None,
@@ -1885,7 +1992,12 @@ def load_trainer_checkpoint(
     if seed_result.get("status") == "skipped":
         raise ArtifactError(seed_result["reason"])
     trainer = ReinforceTrainer(
-        StockSelectionPolicy(config.training.convolution_mode),
+        StockSelectionPolicy(
+            config.training.convolution_mode,
+            config.strategy.number_stocks
+            if config.training.exposure_mode == "learned"
+            else None,
+        ),
         TrainingConfig(
             learning_rate=config.training.learning_rate,
             probability_loss_weight=config.training.probability_loss_weight,
@@ -1908,6 +2020,13 @@ def load_trainer_checkpoint(
             risk_metric=config.training.risk_metric,
             risk_adjusted_objective_weight=(
                 config.training.risk_adjusted_objective_weight
+            ),
+            exposure_mode=config.training.exposure_mode,
+            exposure_entropy_weight=config.training.exposure_entropy_weight,
+            exposure_policy_weight=config.training.exposure_policy_weight,
+            exposure_inference_mode=config.training.exposure_inference_mode,
+            exposure_minimum_probability=(
+                config.training.exposure_minimum_probability
             ),
         ),
     )

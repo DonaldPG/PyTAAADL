@@ -74,6 +74,20 @@ def git_identity(repository: Path | None = None) -> tuple[str, bool]:
         return "unknown", True
 
 
+def git_revision(ref: str, repository: Path | None = None) -> str:
+    """Resolve a local Git ref without mutating branch state."""
+    root = Path(repository or Path.cwd())
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), "rev-parse", ref],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return "unknown"
+
+
 def source_tree_hash(repository: Path | None = None) -> str:
     """Hash tracked content plus relevant untracked package/test/config files."""
     root = Path(repository or Path.cwd()).resolve()
