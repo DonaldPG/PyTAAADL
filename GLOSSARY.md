@@ -47,6 +47,21 @@ The clipped raw model score used to determine whether a stock qualifies for
 selection; qualifying stocks are ranked by their unclipped raw scores.
 _Avoid_: Sigmoid probability
 
+**Exposure level**:
+The number of conceptual portfolio slots assigned to stocks by a
+learned-exposure action. The remaining slots are cash. Supported levels are
+zero through `number_stocks`.
+
+**Fixed mode**:
+The legacy action behavior in which stochastic training samples stocks from
+positive probabilities and deterministic inference independently applies
+`minimum_selection_probability`.
+
+**Learned exposure mode**:
+The optional joint action that stochastically samples an exposure level and
+then conditionally samples stocks without replacement. Deterministic inference
+uses the highest-probability supported exposure level.
+
 **Repeated-price exclusion**:
 An exclusion based on unusually many flat or repeated absolute price changes
 in a stock-month, used as a heuristic for possible filled-in prices. The

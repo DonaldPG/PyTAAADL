@@ -14,6 +14,8 @@ The `experiment/rl-mode` implementation:
 - optionally adds a cross-sectional RankNet objective so higher realized-return stocks learn higher relative logits;
 - selects up to `K` strictly qualifying stocks by model logit;
 - permits cash to replace any unfilled stock slots;
+- optionally learns a categorical 0-through-`K` exposure action in addition to
+  stock ranking;
 - uses whole shares and retains rounding remainder as cash;
 - optimizes a cost-aware monthly portfolio policy with PyTorch REINFORCE;
 - validates on chronological development windows and randomly withheld stocks,
@@ -29,6 +31,12 @@ The explicit locked-holdout evaluation requires frozen candidates and
 below also includes those dates without that approval; viewing or using it for
 tuning compromises their independence. Treat it as exploratory, not a locked
 holdout test.
+
+The `experiment/learnable-exposure` scenario adds an optional policy head that
+selects `0` through `K` active conceptual stock slots. This permits the model to
+learn all-cash and partial-cash actions during training rather than relying
+only on the fixed stock-score threshold at inference. The default
+`training.exposure_mode = "fixed"` remains backward compatible.
 
 ## How the RL method works
 
@@ -76,6 +84,20 @@ Training uses:
 - an exponential moving-average reward baseline;
 - deterministic multi-seed execution; and
 - a net log-account-return reward after whole-share allocation and modeled transaction costs.
+
+When `training.exposure_mode = "learned"`, training instead samples a joint
+action:
+
+```text
+1. sample an active slot count from 0 through K;
+2. conditionally sample that many stocks without replacement; and
+3. apply REINFORCE to the sum of the exposure and stock-selection log
+   probabilities.
+```
+
+Deterministic evaluation decodes the highest-probability supported exposure
+level and then ranks stocks by raw logit. Fixed mode retains the existing strict
+`minimum_selection_probability` behavior.
 
 During evaluation and recommendation, selection is deterministic rather than sampled.
 Previously saved checkpoints are compatible, but their selections can change
@@ -165,8 +187,9 @@ pytaaadl_rl/
   experiments.py split construction and multi-seed training
   features.py    point-in-time features, labels, and eligibility
   full_history.py exploratory full-history backtests, plots, and CSVs
-  policy.py      PyTorch encoder and Plackett-Luce sampling
-  selection.py   strict probability filtering and top-K selection
+  policy.py      PyTorch encoder, stock sampler, and optional exposure sampler
+  scenario_reporting.py fixed-regime CSVs, plots, and paired-run comparison
+  selection.py   fixed-score and learned-exposure decoders
   splits.py      purged segments and pseudo-price construction
   training.py    REINFORCE and checkpoint support
 
@@ -175,6 +198,7 @@ docs/plans/      design, review, and session documentation
 logs/            local ignored logs; only .gitkeep is tracked
 purgatory/       archived pre-RL deep-learning pipeline and related inputs
 rl-experiment.toml
+configs/learnable-exposure/
 pyproject.toml
 uv.lock
 ```
@@ -266,6 +290,91 @@ Run the configured multi-seed experiment:
 ```bash
 uv run pytaaadl-rl train --config rl-experiment.toml
 ```
+
+#### Learnable all-cash and partial-cash scenario
+
+The checked-in scenario files are:
+
+- `configs/learnable-exposure/control.toml`: fixed legacy action;
+- `configs/learnable-exposure/candidate.toml`: learned 0-through-`K` action;
+- `configs/learnable-exposure/regimes.json`: preregistered fixed periods; and
+- `configs/learnable-exposure/splits.json`: five paired split definitions.
+
+From the repository root on Linux or macOS, first audit and run a one-epoch
+candidate smoke test. Use `training.device=cpu` when GPU backends are not
+available:
+
+```bash
+uv run pytaaadl-rl audit \
+  --config configs/learnable-exposure/candidate.toml
+
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/candidate.toml \
+  --set training.epochs=1 \
+  --set 'training.seeds=[0]'
+```
+
+Run the preregistered control and learned candidate for one split:
+
+```bash
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/control.toml
+
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/candidate.toml
+```
+
+The TOMLs use external artifact roots:
+
+```text
+../pyTAAA_runs/learnable-exposure-control/
+../pyTAAA_runs/learnable-exposure-candidate/
+```
+
+To execute the five registered paired development splits, override all four
+year bounds together for each row in `splits.json`. For example, split `02`:
+
+```bash
+COMMON_OVERRIDES=(
+  --set training.train_start_year=2004
+  --set training.train_end_year=2008
+  --set training.val_start_year=2009
+  --set training.val_end_year=2023
+)
+
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/control.toml \
+  "${COMMON_OVERRIDES[@]}"
+
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/candidate.toml \
+  "${COMMON_OVERRIDES[@]}"
+```
+
+Use the same pattern for all rows `01` through `05`; do not alter dates after
+inspecting a result. Each run emits:
+
+- `epoch-metrics.csv`;
+- `decision-metrics.csv`;
+- full-history JSON and PNG evidence;
+- fixed bull, neutral, and bear regime metrics;
+- exposure/cash overlays; and
+- traded/BH Sharpe and Sortino columns for 2007-2008, 2015, and 2021-2022.
+
+After paired control and candidate runs complete, compare their external run
+directories:
+
+```bash
+uv run pytaaadl-rl compare-exposure \
+  --control-run-dir ../pyTAAA_runs/learnable-exposure-control/<control-run-id> \
+  --candidate-run-dir ../pyTAAA_runs/learnable-exposure-candidate/<candidate-run-id> \
+  --output ../pyTAAA_runs/learnable-exposure-comparison
+```
+
+The comparison writes `paired-comparison.csv` and
+`paired-comparison.json`. It is not a locked-holdout result unless the paired
+run was separately approved, frozen, and clean-source evaluated with
+`holdout_approved = true`.
 
 Training supports deterministic continuation and interrupted-run recovery:
 
@@ -573,17 +682,16 @@ returns:
   downside returns;
 - neither metric directly penalizes maximum drawdown, path length of a
   drawdown, or occasional concentrated gains; and
-- the current action is stock selection rather than a separately learned
-  decision to hold zero or partial equity exposure. Training normally fills
-  `K` sampled positions because every positive sigmoid probability participates
-  in exploration, while deterministic inference may hold cash because of the
-  configured score cutoff.
+- with the default `exposure_mode = "fixed"`, training still learns stock
+  selection while normally filling `K` sampled positions. Learned all-cash and
+  partial-cash support is available in `exposure_mode = "learned"`;
+- learned exposure adds a policy-gradient path for cash decisions but does not
+  itself add market-regime features or a drawdown-specific reward.
 
 Consequently, the implemented reward can support the desired tradeoff but is
-not a complete bear-market exposure objective. Point-in-time market state, a
-learnable cash/partial-exposure action, stock-versus-cash targets, and an
-explicit bounded drawdown penalty are research proposals, not implemented
-features. See
+not a complete bear-market exposure objective. Point-in-time market state,
+stock-versus-cash targets, and an explicit bounded drawdown penalty remain
+research proposals. See
 [Bear-market training strategies](docs/plans/2026-12-03__bear-market-training-strategies.md)
 and
 [Plan: improve bear-market performance](docs/plans/2026-12-04__bear-market-downside-learning-plan.md).
@@ -739,9 +847,11 @@ checkpoint scoring formula does not change this training bonus.
 For a proposed alternative that caps Sortino's optimization contribution at 3
 while retaining raw diagnostics, see
 [Bounded Sortino and Optional Excess-Cash Penalty](docs/plans/rl-bounded-sortino-objective.md).
-The proposal includes an additive growth/risk objective, cash-action limitations,
-validation criteria, and online references. It is not implemented; 3 is an
-experimental saturation setting, not a universal upper bound on Sortino.
+The proposal includes an additive growth/risk objective, an optional cash
+penalty, validation criteria, and online references. The bounded objective is
+not implemented; 3 is an experimental saturation setting, not a universal
+upper bound on Sortino. Learned cash-slot actions are implemented separately
+and do not activate this proposed cash penalty.
 
 Adaptive training labels are optional. With
 `training.adaptive_threshold_enabled=true`, a new selected-risk-metric high
@@ -912,9 +1022,12 @@ The root [rl-experiment.toml](rl-experiment.toml) contains the initial research 
 | `split_mode` | `walk-forward` by default; `leave-year-out` is a non-temporal diagnostic |
 | `risk_metric` | `sortino` or `sharpe` for checkpoint selection and adaptive decisions |
 | `risk_adjusted_objective_weight` | weight of the episode-level risk-adjusted growth bonus |
+| `exposure_mode` | `fixed` legacy action or `learned` 0-through-`K` cash/stock exposure |
+| `exposure_policy_weight`, `exposure_entropy_weight` | learned exposure policy gradient and exploration weights |
 | `adaptive_threshold_*` | optional per-seed threshold schedule, increments, patience, and bounds |
 | `preprocess_backtest_prices` | retrospectively repair full-history report marks in memory; never rewrite quote data |
 | `holdout_approved` | required locked-holdout permission |
+| `regime_windows_path` | preregistered fixed-regime scenario reporting definition |
 | `seed_backtest_plot` | create the combined exploratory full-history PNG per seed (default `true`) |
 | `epoch_backtest_plots` | per-epoch exploratory full-history PNGs: `true`, `false`, or `"score"` to plot epochs above `score_min_train_score` and prune unprotected epochs below it (default `"score"`) |
 | `score_threshold_sharpe_gain_dd` | `train_score` thresholds for Sharpe, annualized gain, and average drawdown (default `[1.65, 0.5, -0.0725]`) |

@@ -27,6 +27,8 @@ implemented behavior; place historical reasoning and unimplemented proposals in
 - Learned-exposure scenario artifacts add `epoch-metrics.csv`,
   `decision-metrics.csv`, fixed bull/neutral/bear regime metrics, and
   exposure-aware full-history overlays under the external run directory.
+  Epoch CSVs additionally include traded and equal-weight benchmark Sharpe and
+  Sortino ratios for 2007-2008, 2015, and 2021-2022.
 - Training is multi-seed and saves every epoch. The best calibration checkpoint
   is the default inference checkpoint; a separate best development checkpoint
   is retained for comparison.
@@ -62,17 +64,25 @@ flowchart LR
     HEAD --> LOGIT
     LOGIT --> PROB
 
+    EXPOSURE["Optional exposure head<br/>K + 1 categorical logits"]:::model
+    EXPOSURE_PROB["Exposure 0/K through K/K"]:::model
+    GLOBAL --> EXPOSURE --> EXPOSURE_PROB
+
     BCE["Masked BCE label<br/>future gain >= threshold_percent<br/>weight: probability_loss_weight"]:::train
     RANK["Optional RankNet label<br/>higher horizon gain is winner<br/>weight: relative_score_weight"]:::train
     PROB --> BCE
     LOGIT --> RANK
 
     SAMPLE["Plackett-Luce sample without replacement<br/>training cutoff = 0"]:::train
+    JOINT["Joint learned action<br/>exposure level + conditional stocks"]:::train
     PROB --> SAMPLE
+    PROB --> JOINT
+    EXPOSURE_PROB --> JOINT
     ACCOUNT["Whole-share rebalance<br/>cash + costs + next monthly fill"]:::reward
     MONTHLY["Monthly log reward<br/>log(next pre-trade / post-trade)"]:::reward
     EPISODE["Episode shaping<br/>discounted return-to-go<br/>Sharpe or Sortino bonus<br/>EMA baseline"]:::reward
     SAMPLE --> ACCOUNT --> MONTHLY --> EPISODE
+    JOINT --> ACCOUNT
 
     LOSS["REINFORCE + BCE + RankNet + L2<br/>gradient clip; Adam optimizer"]:::train
     BCE --> LOSS
@@ -80,9 +90,11 @@ flowchart LR
     EPISODE --> LOSS
 
     SCORE["Clipped raw logit selection score<br/>strict minimum_selection_probability"]:::inference
-    SELECT["Rank qualifying stocks<br/>top number_stocks or cash"]:::inference
+    EXPOSE_DECODE["Learned decoder<br/>argmax 0 through K"]:::inference
+    SELECT["Rank qualifying stocks or decoded exposure<br/>then top stocks or cash"]:::inference
     EXECUTE["Next-adjusted-close execution<br/>integer shares; cash remainder"]:::inference
     LOGIT --> SCORE --> SELECT --> EXECUTE
+    EXPOSURE_PROB --> EXPOSE_DECODE --> SELECT
 ```
 
 The future threshold labels and realized gains are training targets only. They
@@ -182,6 +194,9 @@ Relevant TOML controls for these diagrams:
 | `minimum_selection_probability`, `number_stocks` | deterministic inference qualification and top-`K` cap |
 | `relative_score_weight` | RankNet strength alongside BCE and REINFORCE |
 | `risk_metric`, `risk_adjusted_objective_weight` | episode and checkpoint risk shaping |
+| `exposure_mode` | fixed legacy threshold action or learned 0-through-`K` exposure |
+| `exposure_entropy_weight`, `exposure_policy_weight` | learned exposure exploration and policy-gradient scaling |
+| `regime_windows_path` | fixed regime labels and scenario-report artifact generation |
 
 ## Hard invariants
 
@@ -265,10 +280,34 @@ the research objective:
   consistency;
 - terminal growth can still favor occasional unusually large gains; and
 - the current action learns stock selection, not a complete cash or partial
-  equity-exposure decision.
+  equity-exposure decision when `exposure_mode = "fixed"`;
+- `exposure_mode = "learned"` supplies a complete 0-through-`K` action and
+  keeps the stock-ranking losses unchanged, but it has not yet received the
+  planned paired development and locked-holdout evaluation.
 
-The plans for bounded drawdown, exposure actions, market context, and
-stock-versus-cash targets are research proposals rather than current behavior.
+The plans for market context, stock-versus-cash targets, bounded drawdown
+objectives, and true short accounting remain unimplemented research proposals.
+
+## Learnable-exposure Linux commands
+
+From the repository root:
+
+```bash
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/control.toml
+
+uv run pytaaadl-rl train \
+  --config configs/learnable-exposure/candidate.toml
+
+uv run pytaaadl-rl compare-exposure \
+  --control-run-dir ../pyTAAA_runs/learnable-exposure-control/<control-run-id> \
+  --candidate-run-dir ../pyTAAA_runs/learnable-exposure-candidate/<candidate-run-id> \
+  --output ../pyTAAA_runs/learnable-exposure-comparison
+```
+
+Control and candidate must use identical data, seeds, costs, and split
+overrides. Generated checkpoints, PNGs, JSON, and complete CSVs remain under
+external artifact roots, not in Git.
 
 ## Validation
 
