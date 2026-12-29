@@ -1,3 +1,5 @@
+# Learned-exposure candidate using rank-7-era 2007-2013 parameters and all
+# best-trained-model report seeds. See docs/besttrainedmodels/besttrainedmodels.md.
 [data]
 hdf5_path = "../../../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
 symbols_path = "../../../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
@@ -8,8 +10,8 @@ preprocess_backtest_prices = true
 lookback_sessions = 252
 horizon_sessions = 21
 threshold_percent = 2.0
-minimum_selection_probability = 0.5
-number_stocks = 7
+minimum_selection_probability = 0.0002
+number_stocks = 11
 weighting = "equal"
 maximum_repeated_sessions_per_month = 5
 repeat_return_atol = 1e-12
@@ -22,14 +24,14 @@ impact_bps = 0.0
 fractional_shares = false
 
 [training]
-seed = 0
-seeds = [0, 1, 2, 3, 4]
+seed = 85
+seeds = [23, 25, 42, 46, 85]
 device = "auto"
 convolution_mode = "causal"
 validation_year = 0
-train_start_year = 2004
-train_end_year = 2020
-val_start_year = 2021
+train_start_year = 2007
+train_end_year = 2013
+val_start_year = 2019
 val_end_year = 2023
 validation_lookback_policy = "overlap"
 withheld_stock_fraction = 0.20
@@ -37,7 +39,7 @@ epochs = 100
 batch_size = 16
 learning_rate = 0.0003
 probability_loss_weight = 1.0
-relative_score_weight = 0.1
+relative_score_weight = 0.7
 l2_weight = 0.00001
 discount_factor = 0.99
 baseline_update_rate = 0.01
