@@ -1,788 +1,895 @@
-# Plan: improve bear-market performance without losing recovery participation
+# Implementation plan: learnable long/cash exposure
 
 - Date: 2026-12-04
-- Status: research plan; no implementation approval
-- Scope: model, target, training objective, and evaluation changes for the
-  active RL stock-selection pipeline
-- Related plan:
-  [2026-12-03 bear-market strategies](./2026-12-03__bear-market-training-strategies.md)
+- Updated: 2026-12-28
+- Status: agent-ready specification; implementation not started
+- Branch: `experiment/learnable-exposure`, created directly from `main`
+- Related decision:
+  [bear-market training strategy decision](./2026-12-03__bear-market-training-strategies.md)
+- Scenario count: one
+- Short-only role: inverse-return indicator/overlay only, never a true short
+  account or promoted short profit
 
-## Executive recommendation
+## Goal
 
-Do not train a separate "bear-only" model first. The more direct problem is
-that the model currently learns excellent stock ordering but does not learn
-the complete action that is used in live backtesting: **how much capital
-should be exposed to stocks at all?**
+Implement one independently branched scenario that teaches a stochastic
+policy to choose `0` through `K` active conceptual stock slots, gives the
+cash/partial-cash decision a REINFORCE gradient, and uses the same action at
+deterministic inference. Preserve the existing stock-ranking objective and
+whole-share accounting.
 
-The recommended experiment sequence is:
+The scenario must optimize traded portfolio profit subject to fixed bull,
+neutral, and bear guardrails. It must also produce complete per-epoch
+parameters and metrics, decision-level evidence, and backtest overlays that
+make profit and return consistency inspectable.
 
-1. freeze the resolved score contract and baseline, then add regime-specific
-   diagnostics;
-2. make training and inference use the same learnable cash/exposure action;
-3. add point-in-time market context, especially volatility, drawdown, trend,
-   and market breadth;
-4. add a cash/stock ranking alternative and an optional downside target;
-5. add a bounded drawdown penalty only after the cash action works;
-6. investigate shorts only after long/cash performance is established.
+## Definition of done
 
-The highest-value conceptual change is to separate two questions:
+The scenario is complete when an agent can:
 
-```text
-Stock question:    Which stocks should rank highest?
-Exposure question: How much of the account should be in those stocks now?
+1. create the branch directly from `main`;
+2. run the frozen control and candidate from resolved TOML files;
+3. demonstrate that 0, partial, and full exposure are legal stochastic and
+   deterministic actions;
+4. demonstrate that an all-cash action has a finite, nonzero exposure log
+   probability and receives policy-gradient credit;
+5. reproduce an existing fixed-slice control with exposure learning disabled;
+6. emit all required external run artifacts, including `epoch-metrics.csv`;
+7. generate profit, consistency, regime, exposure, and benchmark overlays;
+8. compare all configured seeds and five paired split runs;
+9. preserve locked-holdout controls; and
+10. pass focused tests, compile checks, `git diff --check`, and an artifact
+    audit.
+
+## Branch bootstrap
+
+The implementation agent must first inspect and stop if the current worktree
+has changes that overlap its target files. It must not discard, reset, commit,
+or transfer unrelated uncommitted work. Ask the maintainer to preserve or
+commit the outstanding planning/configuration work before branch creation.
+
+```bash
+git status --short --branch
+test "$(git branch --show-current)" = "main"
+MAIN_BASE="$(git rev-parse main)"
+git fetch origin main
+test "$MAIN_BASE" = "$(git rev-parse origin/main)"
+git switch -c experiment/learnable-exposure "$MAIN_BASE"
+test "$(git branch --show-current)" = "experiment/learnable-exposure"
+git rev-parse main
 ```
 
-A single stock-rising probability is being asked to answer both questions.
-That is difficult because a stock can rise relative to other stocks while the
-whole market is falling, and a stock can be excellent for selection while
-the correct portfolio exposure is still small.
+Persist the printed base commit in the scenario run manifest; do not create a
+temporary tracked or untracked file. Never branch from or merge
+`experiment/short-only`.
 
-## What the three plots show
+`main` must remain an immutable base after this point. Before every edit batch,
+commit, generated run, or push, the agent must assert:
 
-The inspected plots are:
+```bash
+test "$(git branch --show-current)" = "experiment/learnable-exposure"
+test "$(git rev-parse main)" = "$MAIN_BASE"
+```
 
-- `full-history-seed-97-epoch-00007.png`
-- `full-history-seed-97-epoch-00015.png`
-- `full-history-seed-97-epoch-00074.png`
+Do not commit a literal `MAIN_BASE` shell variable into source. Record the
+resolved SHA-256 Git commit hash in the external source manifest.
 
-Their matching JSON reports show:
+Implementation commits are allowed only on `experiment/learnable-exposure`.
+Because each shell invocation may not retain `MAIN_BASE`, use the resolved
+commit hash recorded in the run manifest for later comparisons. Push only the
+scenario branch explicitly:
 
-| Epoch | Traded final value | Traded average drawdown | Traded Sortino | Months beating basket |
-| ---: | ---: | ---: | ---: | ---: |
-| 7 | 209,639 | -0.0099 | 0.241 | 55.2% |
-| 15 | 761,863 | -0.0416 | 0.400 | 54.2% |
-| 74 | 3,021,336,241 | -0.1015 | 1.252 | 41.2% |
+```bash
+git push -u origin experiment/learnable-exposure
+```
 
-The benchmark's final value in the same reports is 3,240,256.
+Never run an unqualified `git push`, `git commit` while on `main`, or a command
+that updates `main`. Do not merge to `main` as part of implementation. A merge
+or pull request is a separate maintainer-approved publication step.
 
-The plots suggest that training progressively discovers a powerful
-recovery-period stock-selection pattern around the orange highlighted region.
-That region follows a substantial market decline. At epoch 74 the black
-traded line rises sharply after the trough and eventually achieves very large
-outperformance, but it also has much more severe losses in earlier downturns
-and a wider drawdown footprint than the red basket.
+## A. Freeze the control contract
 
-This is important evidence, but it is not proof that "more training" monotonically
-improves the model:
+### A1. Record baseline provenance
 
-- the comparison is on the same long history used to inspect and motivate the
-  experiment, so it is diagnostic rather than an unbiased final test;
-- the later epoch wins because it compounds exceptional recovery choices,
-  which can coexist with poor bear protection;
-- a single seed and three checkpoints are too few to separate a stable
-  training effect from checkpoint, seed, and epoch selection effects; and
-- the high terminal value can hide the practical cost of an intolerable
-  intermediate drawdown.
+Before model edits, create these checked-in scenario inputs:
 
-The main conclusion is more useful: the learned ranking skill is valuable,
-but it needs a separate mechanism that can reduce its exposure during
-adverse markets.
+```text
+configs/learnable-exposure/control.toml
+configs/learnable-exposure/candidate.toml
+configs/learnable-exposure/regimes.json
+configs/learnable-exposure/splits.json
+```
 
-## Current model and the principal training mismatch
+`control.toml` must resolve exposure learning to disabled and otherwise match
+the approved main control. `candidate.toml` must differ only by the exposure
+scenario controls described below. The first implementation run must not change
+data, stock labels, costs, seed sets, split windows, or selection settings at
+the same time.
 
-The stock encoder receives nine per-stock channels in
-[`features.py`](../../pytaaadl_rl/features.py):
+`splits.json` must freeze the five paired development checks below. The shared
+`validation_end_year = 2023` boundary is intentional: every check can observe
+the 2020 and 2022 bear windows plus the applicable earlier bull/neutral
+windows, while remaining before the locked holdout.
 
-- 1-, 5-, 21-, 63-, and 252-session returns;
-- distance from the 21-, 63-, and 252-session moving averages; and
-- 21-session stock-level volatility.
+| Split | Train start | Train end | Validation start | Validation end |
+| --- | ---: | ---: | ---: | ---: |
+| 01 | 2004 | 2006 | 2007 | 2023 |
+| 02 | 2004 | 2008 | 2009 | 2023 |
+| 03 | 2004 | 2010 | 2011 | 2023 |
+| 04 | 2004 | 2012 | 2013 | 2023 |
+| 05 | 2004 | 2014 | 2015 | 2023 |
 
-The policy combines each stock representation with only three global values in
-[`policy.py`](../../pytaaadl_rl/policy.py): cash fraction, eligible fraction,
-and prior turnover. Training uses sigmoid probabilities for BCE and stochastic
-sampling. Evaluation intentionally uses `clip(raw_logit, 0, 1)` as its
-selection/reporting score, while retaining the raw logit for diagnostics. A
-label is `1` when the stock rises by at least the configured threshold,
-currently 2%, over the next 21 sessions. The supervised component is binary
-cross-entropy in [`training.py`](../../pytaaadl_rl/training.py).
+These checks are nested and not independent crises. Each candidate run uses
+the listed split with identical control, seeds, and artifact rules. If the
+loaded panel's locked holdout begins in or before 2023, stop and reject the
+config rather than shortening the registered window after results are known.
 
-Volatility is therefore already present at the **individual-stock** level,
-but market-wide volatility, trend, breadth, and drawdown are not. The latter
-describe the ocean in which all stocks are moving. A stock may have low
-recent volatility while the broad market is entering a sharp risk-off
-period.
+The source manifest must contain:
 
-There is an action and score-space mismatch:
+- base and current Git commit;
+- `git_dirty`;
+- Python and PyTorch versions;
+- config source and SHA-256;
+- data and symbol-list SHA-256;
+- resolved train, validation, and holdout dates;
+- seed list and withheld symbols;
+- normalizer fit range; and
+- control/candidate label.
 
-- training samples up to `number_stocks` candidates from every positive
-  probability with a threshold of zero, and positive sigmoid outputs normally
-  fill all available slots;
-- deterministic inference applies the configured
-  `minimum_selection_probability` to clipped raw logits and can select fewer
-  than `number_stocks` or hold all cash.
+### A2. Freeze score semantics
 
-The clipped-logit behavior is intentional, tested, and documented; it is not
-a sigmoid-conversion bug. The concern is instead that training and
-deterministic deployment use different score spaces and, more importantly,
-different action support.
-
-An all-cash or low-exposure choice is therefore permitted at inference but
-has no complete, differentiated policy-gradient path during training.
-Changing the stock threshold through BCE is indirect. The model is not really
-trained to decide, "In this state, no stock is worth owning."
-
-This mismatch should be fixed before assigning most importance to
-loss-weighting tricks.
-
-## Independent reviewer reconciliation
-
-A second agent reviewed the plan and active implementation. Both reviewers
-agreed on the action mismatch and ranks 1-9; they disagreed with the original
-financial probability estimates, which the independent reviewer considered
-too high. A follow-up code/history check also corrected the review's initial
-mistaken claim that the clipped-logit path was a bug.
-
-The established contract is:
-
-- training BCE uses sigmoid probabilities;
-- training Plackett-Luce sampling uses sigmoid probabilities;
-- calibration, backtesting, and report histograms use
-  `clip(raw_logit, 0, 1)` as the intentional deterministic selection score; and
-- raw logits are retained for ranking/diagnostics.
-
-For the inspected run, the manifest records
-`minimum_selection_probability = 0.0002` and
-`relative_score_weight = 0.7`, so the clipping is part of that resolved
-experiment, not an equivalent presentation of a 0.5 sigmoid cutoff.
-
-The review also clarified two different uses of "probability":
-
-1. **A - useful, testable evidence:** the experiment is likely to produce a
-   causal, interpretable go/no-go result.
-2. **B - financial success:** the experiment is likely to satisfy every
-   out-of-sample performance condition below.
-
-Ranks 1-6 exceed 75% under A. Neither reviewer believes any financial idea
-exceeds 75% under B before new, unbiased testing; calling such a result likely
-would manufacture confidence from a few overlapping market crises.
-
-For B, a well-tested change must:
-
-1. reduce a preregistered bear-period loss metric **or** maximum drawdown by
-   at least 20% relative to the frozen control;
-2. preserve at least 90% of the control's normal/recovery return;
-3. pass at least 4 of 5 preregistered paired split runs, understood as repeated
-   checks rather than five independent crises; and
-4. use identical costs, eligibility, and share-accounting behavior.
-
-Metric definitions, period boundaries, and the "or" choice must be fixed
-before results are inspected. Multiple seeds quantify optimization variance;
-they do not create additional independent historical bear markets. Multiple
-explicit splits cover different chronological regimes, but they are still
-individual user-configured runs rather than folds generated by one
-cross-validation command.
-
-## Consensus-ranked ideas
-
-The B values below are subjective planning estimates, not calibrated
-forecast probabilities.
-
-| Rank | Experiment | Consensus A: useful evidence | Consensus B: financial success | Agreement and change |
-| ---: | --- | ---: | ---: | --- |
-| 1 | Training/inference parity plus learnable exposure | **95% (90-98%)** | **38% (30-45%)** | Rank agreed; original 45-60% B was lowered because monthly rewards provide few independent crises. |
-| 2 | Point-in-time market context plus soft exposure scaling | **85% (80-90%)** | **28% (20-35%)** | Rank agreed; original 50-65% B was lowered because context needs a working exposure action and point-in-time basket validation. |
-| 3 | Stock-versus-cash ranking | **90% (85-95%)** | **22% (15-30%)** | Rank agreed; the inspected run already enables stock-to-stock ranking, while stock-versus-cash remains a distinct test. |
-| 4 | Bounded downside/drawdown reward | **80% (75-85%)** | **22% (15-30%)** | Rank agreed; original 35-50% B was lowered because the penalty may overlap existing risk feedback and has few crisis observations. |
-| 5 | Auxiliary negative-return target | **80% (75-85%)** | **17% (10-25%)** | Rank agreed; original 30-45% B was lowered because a signal cannot change exposure by itself and monthly labels overlap. |
-| 6 | Capped bear-period sample weighting | **80% (75-85%)** | **15% (10-20%)** | Rank agreed; original 30-45% B was lowered because weighting cannot create independent bear episodes. |
-| 7 | Regime-conditioned architecture | **65% (55-75%)** | **10% (5-15%)** | Rank agreed; deferred because extra model capacity is poorly supported by few distinct regimes. |
-| 8 | Long/short action space | **45% (35-55%)** | **6% (3-10%)** | Rank agreed; deferred until borrow, margin, and short-accounting risks are implemented. |
-| 9 | Train only or mainly on bears | **45% (35-55%)** | **5% (2-8%)** | Rank agreed; dropped from the active roadmap because it directly sacrifices the recovery experience the objective must preserve. |
-
-Ranks 1-6 are worth implementing as controlled experiments under the 75% A
-criterion. Combining them without isolated ablations would still make the
-financial contribution of any one component unknowable.
-
-## Experiment prerequisite: freeze the score and action contract
-
-Preserve the current distinction rather than silently converting all paths to
-sigmoid probabilities. Freeze and document:
+With exposure disabled, preserve:
 
 - sigmoid probabilities for training BCE and Plackett-Luce sampling;
-- clipped raw logits for deterministic selection and report histograms;
-- the resolved threshold in the same score space;
-- raw logits retained alongside deterministic selection scores; and
-- test fixtures proving each path behaves as intended.
+- unclipped raw logits for ranking;
+- clipped raw logits for the current deterministic selection/report score;
+- the existing strict `minimum_selection_probability` behavior; and
+- `ALL_CASH` only through the existing stock threshold path.
 
-Also preregister:
+The new learned-exposure decoder applies only when enabled. Changing these
+legacy semantics is a separate bug or migration, not part of this experiment.
 
-- explicit train and validation year ranges for each chronological split;
-- whether overlapping validation lookback or disjoint validation-only history
-  is being used;
-- one fixed definition for bear, normal, trough, and recovery periods;
-- the exact drawdown, tail, and return metrics;
-- the checkpoint-selection rule;
-- the paired split runs and untouched confirmatory locked holdout.
+### A3. Fixed regimes
 
-Before changing this contract in a future experiment, run the old and new
-score paths as separate labeled controls. Changing sigmoid probabilities to
-clipped logits is not a bug fix to apply implicitly inside the bear-market
-experiments.
+`regimes.json` must freeze these inclusive date ranges:
 
-## Current user-controlled training and validation splits
-
-The implementation no longer requires a randomly selected single validation
-year. In [`config.py`](../../pytaaadl_rl/config.py), the user can set all four
-inclusive year boundaries:
-
-```toml
-[training]
-train_start_year = 2004
-train_end_year = 2020
-val_start_year = 2021
-val_end_year = 2023
-split_mode = "walk-forward"
-validation_lookback_policy = "overlap"
+```json
+{
+  "schema_version": 1,
+  "bear": [
+    ["2007-10-09", "2009-03-09"],
+    ["2020-02-19", "2020-03-23"],
+    ["2022-01-03", "2022-10-14"]
+  ],
+  "neutral": [
+    ["2011-01-03", "2011-12-30"],
+    ["2015-01-02", "2015-12-31"],
+    ["2018-01-02", "2018-12-31"]
+  ],
+  "bull": [
+    ["2009-03-10", "2010-12-31"],
+    ["2013-01-02", "2013-12-31"],
+    ["2017-01-03", "2017-12-29"]
+  ]
+}
 ```
 
-All four fields must be set together to nonzero years; a partial explicit
-window is rejected. The legacy `validation_year` path remains for configs
-without an explicit window.
+The reporting code must treat these values as labels, not model features. If a
+window has no permitted decisions, it must emit `unavailable` and not derive a
+zero from missing data.
 
-[`resolve_year_split`](../../pytaaadl_rl/experiments.py:123) validates that
-all four years exist, training precedes validation, and validation ends before
-the locked holdout. The configured split is then enforced by
-[`_split_masks`](../../pytaaadl_rl/experiments.py:360):
+## B. Configuration contract
 
-- walk-forward training stops before validation;
-- the horizon is purged around validation and holdout boundaries;
-- feature construction can use `overlap` history through the end of validation
-  or `disjoint` validation-only history;
-- the final two complete years remain locked holdout years; and
-- `leave-year-out` remains available only as a non-temporal diagnostic because
-  it can train on dates after the validation interval.
+Add exposure settings without changing existing defaults. Extend
+`TrainingRuntimeConfig` in `pytaaadl_rl/config.py` with:
 
-The locked holdout years are selected by the code as the final two complete
-calendar years; they are not part of the user-assigned training/validation
-window.
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `exposure_mode` | `"fixed"` | `"fixed"` preserves main; `"learned"` enables the scenario |
+| `exposure_entropy_weight` | `0.01` | fixed entropy bonus for exposure exploration |
+| `exposure_policy_weight` | `1.0` | scale for the joint exposure/stock policy gradient |
+| `exposure_inference_mode` | `"argmax"` | deterministic decoder used in evaluation |
+| `exposure_minimum_probability` | `0.0` | initial support floor, not the stock threshold |
 
-The explicit multi-year validation window is valuable for this research:
-the user can place 2000-2003, 2008-2009, 2020, or 2022 in different
-development validation intervals while keeping a later locked holdout
-untouched. A "bear-aware" split should nevertheless be chosen once and
-recorded. Moving boundaries after inspecting a candidate result turns the
-split itself into a tuned hyperparameter.
+Add one artifact setting:
 
-The code supports one resolved split per run. Five paired split runs must
-therefore be five explicitly configured experiments, not one automatic
-five-fold walk-forward routine. For each paired candidate/control split:
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `regime_windows_path` | `None` | optional relative path to `regimes.json` |
 
-1. use the same train and validation ranges;
-2. use the same seeds and withheld symbols;
-3. use identical score, cost, and execution settings;
-4. do not include the locked holdout; and
-5. preserve the later holdout for one final confirmation.
+Validation rules:
 
-The older wording in the base plan about a sampled single development year
-still describes a compatibility path when these four bounds are absent. It
-should not describe the current explicit-range experiments.
+- fixed mode retains all old behavior and accepts old configs;
+- learned mode requires `number_stocks >= 1`;
+- learned mode currently supports `argmax` only;
+- entropy, policy, and floor values are finite and nonnegative; and
+- a configured regime file must exist and match the schema above.
 
-## 1. Learnable cash and partial exposure
+Update `config.py` coercion for `regime_windows_path` so it is resolved as a
+path, not a generic string. Include it in `config_dict`, TOML serialization,
+resolved-config comparisons, and tests.
 
-### Design
+Write unknown-key, invalid-enum, negative-value, and old-checkpoint tests. Do
+not overload `minimum_selection_probability` as an exposure setting.
 
-Give the policy two related outputs:
+## C. Policy contract
+
+Modify `pytaaadl_rl/policy.py` while preserving the current stock-only public
+methods.
+
+### C1. Add an exposure head
+
+Extend `StockSelectionPolicy` with:
+
+```python
+def forward_exposure_logits(self, global_context: Tensor) -> Tensor:
+    """Return K+1 logits for exposure levels 0 through K."""
+```
+
+The model constructor should accept `number_stocks: int | None = None`. A
+`None` value means fixed mode and creates no exposure parameters, preserving
+the exact fixed-mode state-dict shape and legacy checkpoint fixtures. Learned
+mode must pass `number_stocks` explicitly from `TrainingConfig`. The agent
+must update the model construction in `train_run` and checkpoint restoration;
+it must not instantiate a learned-capable model with an inconsistent `K`.
+
+The exposure head should initially be a small projection from the same global
+account context, not a new per-stock encoder:
 
 ```text
-stock_scores[symbol]  -> rank eligible stocks
-exposure_probabilities -> {0/K, 1/K, ..., K/K}
+global_context(3) -> global_projection -> exposure_head -> (K + 1)
 ```
 
-The exposure head selects how many conceptual portfolio slots are active.
-The current stock-selection head then chooses that many stocks. The
-Plackett-Luce log probability should represent both:
+The stock `forward` and `forward_logits` methods retain their current meaning.
 
-1. the selected exposure level, and
-2. the ordered stock selection.
+### C2. Extend the sampled action
 
-Zero exposure must be a real stochastic action in training. A trajectory that
-stays in cash should contribute a valid policy-gradient term, not be
-silently omitted because it has no stock action.
+Extend `SampledAction` without removing existing properties:
 
-Inference should not use an independently tuned stock-probability cutoff.
-Instead, it should use a deterministic version of the same exposure rule,
-such as choosing the highest-probability exposure level or an explicitly
-validated constrained quantile.
+```python
+@dataclass(frozen=True, slots=True)
+class SampledAction:
+    ordered_indexes: tuple[int, ...]
+    ordered_probabilities: tuple[float, ...]
+    log_probability: Tensor
+    exposure_slots: int = 0
+    exposure_log_probability: Tensor | None = None
+    stock_log_probability: Tensor | None = None
+    exposure_probability: float | None = None
+```
 
-### Plain-language rationale
-
-Think of a geophysical inversion with two unknowns: **which locations are
-interesting** and **whether conditions support collecting data today**.
-The stock probabilities answer the first unknown. The exposure head answers
-the second. Sampling both in training lets the reward teach the whole
-decision.
-
-### Why this is first
-
-- It fixes the largest mismatch between training and deployment.
-- It preserves the useful learned stock-ranking behavior.
-- It can protect capital before the architecture attempts to predict exact
-  stock directions.
-- It provides one mechanism through which every later regime, volatility,
-  and downside objective can influence the account.
-
-### Main risk
-
-Cash can become a local optimum. If every decision receives substantial
-supervised stock gradient but only a noisy monthly portfolio reward, the
-exposure head may remain weak. Monitor exposure-head entropy, action
-frequency, and the stock/BCE versus exposure-gradient magnitudes separately.
-
-## 2. Point-in-time market context and soft risk gating
-
-### Inputs
-
-Add a versioned global-market tensor calculated only from prices available
-at the decision date:
-
-- equal-weight eligible-basket 21-, 63-, and 252-session returns;
-- 21- and 63-session annualized realized volatility;
-- drawdown from the trailing 252-session basket peak;
-- fraction of eligible stocks above their 21-, 63-, and 252-session moving
-  averages;
-- cross-sectional return dispersion; and
-- optionally, the fraction of stock correlations or market breadth that has
-  deteriorated.
-
-Fit any normalization only within the training fold. Do not define a feature
-with the future return that later becomes a target.
-
-### Architecture
-
-Start with a small global-context projection. Multiply or add its output at
-the exposure head, not at every stock head. Test a soft continuous exposure
-function before a hard "bear versus bull" classifier:
+Compatibility constructors must remain valid for current tests. In learned
+mode, require both component log probabilities and set:
 
 ```text
-exposure = stock_evidence × soft_gate(trend, volatility, drawdown, breadth)
+joint log probability =
+    exposure_log_probability + stock_log_probability
 ```
 
-A soft gate can reduce from 100% to 50% or 25% exposure. A hard gate often
-solves the declining part of a cycle and creates the opposite problem at the
-first month of recovery.
+`all_cash` means `exposure_slots == 0` when
+`exposure_log_probability is not None`; otherwise it means no ordered indexes
+for legacy stock-only actions.
 
-### Why market volatility matters
+### C3. Joint sampler
 
-The existing 21-session `volatility_21` channel compares each stock with
-itself. It does not say that most stocks have become volatile together.
-Market-level volatility is a measure of common conditions and can reduce
-position size without changing which stock has the best relative rank.
+Add a separate `sample_portfolio_action(...)` function rather than hiding
+exposure behavior inside the legacy stock sampler.
 
-This should be tested in two ablations:
+Required algorithm:
 
-1. context added, exposure head unchanged;
-2. context used by a trainable exposure head.
+1. Validate the finite stock probability vector and `number_stocks`.
+2. Determine `eligible_count`.
+3. Allow exposure levels `0` through `min(K, eligible_count)`.
+4. Normalize exposure probabilities only over those allowed levels.
+5. Sample one exposure level with the seeded trainer generator.
+6. If the exposure is zero, return a real action with no stock indices, finite
+   exposure log probability, and a zero stock log-probability tensor.
+7. Otherwise sample exactly that many stocks without replacement from all
+   positive sigmoid weights, using a cutoff of zero.
+8. Return the sum of the exposure and stock log probabilities.
 
-The second is the intended design; the first measures whether adding context
-accidentally helps stock-level classification by itself.
+The zero-exposure path must not use `probabilities.sum() * 0.0` as a replacement
+for the exposure probability; that legacy zero term is only a stock-action
+artifact.
 
-## 3. Stock versus cash pairwise comparison
+## D. Training change
 
-The current system already has a cross-sectional pairwise-ranking term:
-for realized future gains `G_i` and `G_j`, the model should rank the higher
-gain first.
+Modify `pytaaadl_rl/training.py`.
 
-A useful extension is to include cash as a zero-return benchmark:
+### D1. Preserve legacy and candidate paths
+
+Branch only at the action boundary:
+
+```python
+if config.exposure_mode == "learned":
+    action = sample_portfolio_action(
+        stock_probabilities,
+        exposure_logits,
+        number_stocks=config.number_stocks,
+        generator=self.generator,
+    )
+else:
+    action = sample_plackett_luce(
+        stock_probabilities,
+        number_stocks=config.number_stocks,
+        minimum_selection_probability=0.0,
+        generator=self.generator,
+    )
+```
+
+Do not change BCE or RankNet formulas for the first candidate. Their loss
+weights and the current reward formula must remain identical to control.
+
+### D2. Build the exact executed selection
+
+For learned mode:
+
+- use `action.exposure_slots` as the selected count;
+- set `conceptual_slot_weights` to `1 / K` for every selected stock;
+- set `cash_slots = K - exposure_slots`;
+- set `status = "ALL_CASH"` only at zero exposure; and
+- preserve the sampled stock order for a given action.
+
+Mask reward-excluded or unavailable candidate stocks before the joint sampler.
+If that reduces stock support, exposure levels above the executable count
+must be masked. Do not sample a stock and later silently drop it while
+retaining an exposure decision for a larger slot count.
+
+### D3. Gradient contract
+
+The candidate policy-gradient term is:
 
 ```text
-compare stock_i with cash using:
-    G_i > 0       -> stock ranks above cash
-    G_i <= 0      -> cash ranks above stock
+loss_pg = -mean(
+    exposure_policy_weight
+    * advantage
+    * (exposure_log_prob + stock_log_prob)
+)
 ```
 
-Cash need not be a neural prediction. It can be represented as a fixed
-pseudo-asset with score/logit zero in a pairwise loss or as the neutral
-decision in an exposure head.
+All valid actions, including all cash, contribute. Keep an action excluded
+only for an explicit hard failure such as missing execution data, and record
+that reason. Do not use `not action.all_cash` as the active mask in learned
+mode.
 
-This is better aligned than merely asking whether the stock exceeds a fixed
-2% threshold because the cash comparison has an obvious economic meaning:
-own the stock or keep this portion of capital unexposed.
-
-Keep the current threshold-BCE head initially. Then compare:
-
-- BCE only;
-- BCE plus stock-to-stock ranking;
-- BCE plus stock-to-stock and stock-versus-cash ranking.
-
-Do not replace the threshold probability immediately. A multi-task setup
-preserves its existing interpretation while determining whether the
-absolute-return signal adds value.
-
-## 4. Explicit negative-return or downside target
-
-For each stock, add an auxiliary head predicting:
+Add the exposure entropy bonus separately:
 
 ```text
-P(return over the next 21 sessions < 0)
+loss_entropy = -exposure_entropy_weight * mean(exposure_entropy)
 ```
 
-This complements the current:
+Do not subtract entropy from the supervised BCE or ranking components.
+
+Extend `LossBreakdown` with:
+
+- `exposure_policy_gradient`;
+- `exposure_entropy`;
+- `stock_policy_gradient`;
+- `mean_exposure_slots`;
+- `all_cash_action_fraction`;
+- `exposure_action_counts` for levels `0..K`; and
+- `exposure_head_gradient_norm`.
+
+Keep aggregate metric names backward compatible by reporting the total policy
+gradient in `policy_gradient`.
+
+### D4. Checkpoint contract
+
+Increment the checkpoint format version. A checkpoint must record:
+
+- exposure mode and all exposure settings;
+- model state for the exposure head;
+- optimizer state;
+- sampler RNG state; and
+- action/decoder schema version.
+
+Loading behavior:
+
+- an old fixed-mode checkpoint may be loaded by fixed-mode control code;
+- a learned checkpoint is rejected if the exposure `K` or decoder version
+  differs;
+- an old checkpoint must never be silently loaded with missing exposure head
+  weights in learned mode; and
+- resume validation still rejects an incompatible objective.
+
+## E. Deterministic selection and evaluation
+
+Modify `pytaaadl_rl/evaluation.py`, and add a decoder in
+`pytaaadl_rl/selection.py` only for the new action. Preserve the existing
+`select_probabilities` function for fixed mode.
+
+### E1. Learned-exposure decoder
+
+At inference, calculate:
+
+1. stock logits and exposure logits;
+2. mask exposure levels that exceed eligible stock support;
+3. choose the highest-probability allowed exposure level (`argmax`);
+4. sort eligible stocks by raw logit, then symbol for ties;
+5. select exactly the decoded number of stocks;
+6. ignore `minimum_selection_probability` for stock eligibility in this mode;
+   it remains available and recorded for the legacy control only;
+7. retain clipped logit values for reporting histograms and diagnostics; and
+8. continue to apply exclusions, whole-share affordability, fills, and costs
+   in the current environment.
+
+If the decoder cannot select a stock because its fill is unavailable, retain
+the existing explicit execution failure status; do not silently substitute a
+different stock or invent a quote.
+
+### E2. Legacy selection tests
+
+The following must remain bit-for-bit behaviorally compatible in fixed mode:
+
+- clipped raw logits form deterministic selection scores;
+- the threshold is strict `>`;
+- ties use raw score and then symbol order;
+- all-cash is possible; and
+- existing report fields keep their meanings.
+
+### E3. Calibration metrics
+
+Extend calibration, validation, full-history, and recommendation metrics to
+include:
+
+- selection/exposure coverage;
+- all-cash and partial-cash decision counts;
+- mean/min/max desired exposure;
+- exposure-level histogram;
+- exposure-head entropy;
+- actual post-fill stock weight and cash remainder; and
+- exposure transitions and whipsaw turnover.
+
+## F. Inverse-price indicator use
+
+Do not add true shorts, negative quantities, borrow cost, or margin code.
+
+The existing `experiment/short-only` branch may be used only as a read-only
+comparison to produce an external inverse-proxy overlay:
+
+1. reproduce a preregistered inverse-proxy run externally;
+2. load its decision dates and selected-count history;
+3. normalize the inverse model's selected fraction to a 0-through-1
+   `inverse_activity_fraction`;
+4. use that fraction directly as a provisional `inverse_cash_indicator`; and
+5. overlay it against the learned exposure model's actual cash weight.
+
+The overlay must not feed the exposure model, change its reward, select its
+checkpoint, or be included in account values. Agreement is a descriptive
+research result:
 
 ```text
-P(return over the next 21 sessions >= 2%)
+high inverse activity
+    + low long exposure
+    + poor benchmark
 ```
 
-The two probabilities are not necessarily complements because a stock can
-land between 0% and 2%. That middle band is economically important: it is
-not an outright crash, but it may not cover trading costs or justify
-portfolio risk.
+may support the interpretation that inverse-return selection is a useful
+cash indicator. Disagreement is not a reason to retune the exposure candidate
+on the same development data.
 
-Consider one of these targets after a first implementation:
+If the team later wants to use the inverse model as an actual input, that is a
+new independent scenario. It must branch from `main`, freeze the companion
+models, prevent training-data self-leakage, and prove point-in-time inference.
 
-1. independent positive/negative auxiliary heads;
-2. a three-class target: down, flat/low return, and high return; or
-3. one return-direction probability plus one uncertainty estimate.
+## G. Epoch and run metrics
 
-The downside head should first be used as a gate or reportable diagnostic.
-It should not automatically become a short signal. A predicted loser in a
-falling market is a reason to prefer cash, but shorting introduces borrow
-cost, availability, margin, and asymmetric upside risk that the existing
-environment does not model.
+Add `write_scenario_epoch_csv(...)` or an equivalent module used by
+`train_run`. It must append or replace one unique row for
+`(run_id, seed, epoch)`, never merge rows from multiple configs accidentally.
 
-The expected benefit is modest because classification alone does not solve
-how much capital to expose. Its best use is to help the exposure head and
-to provide a clear warning metric when that head fails.
+### G1. Required identity and parameter columns
 
-## 5. Bounded downside-aware portfolio reward
-
-The current training already uses a transaction-cost-aware monthly log
-return and a trajectory-level terminal Sortino-like bonus. That is close to a
-good experiment, but the existing bonus is applied at episode scale and can
-be a weak signal for the decision that created a drawdown.
-
-Test, one at a time:
-
-### A. Bounded incremental drawdown penalty
+Every epoch row must contain:
 
 ```text
-reward_t =
-    account_log_return_t
-    - lambda * log(1 + excess_drawdown_t)
+scenario, branch, base_commit, run_commit, run_id, git_dirty
+config_sha256, data_sha256, control_or_candidate, datetime_local
+seed, epoch, epochs
+train_start_year, train_end_year, val_start_year, val_end_year
+lookback_sessions, horizon_sessions, threshold_percent
+number_stocks, minimum_selection_probability, weighting
+withheld_stock_fraction, fixed_withheld_symbols_path
+learning_rate, batch_size, discount_factor, baseline_update_rate
+probability_loss_weight, relative_score_weight, l2_weight
+risk_metric, risk_adjusted_objective_weight
+gradient_clip_norm, deterministic, convolution_mode, split_mode
+validation_lookback_policy, adaptive_threshold_enabled
+adaptive_threshold_increase, adaptive_threshold_decrease
+adaptive_threshold_patience, adaptive_threshold_minimum, adaptive_threshold_maximum
+exposure_mode, exposure_policy_weight, exposure_entropy_weight
+exposure_inference_mode, exposure_minimum_probability
+regime_windows_path
 ```
 
-`excess_drawdown_t` should be a one-sided quantity only when the account's
-drawdown becomes worse than a preregistered limit. Ordinary positive-return
-volatility should not be penalized.
+Paths written to a committed aggregate must be relative repository paths or
+sanitized labels. Full private absolute paths may exist only in external run
+artifacts.
 
-### B. Tail-return penalty
-
-Use a CVaR-like lower-tail objective on a rolling window or an aggregate
-episode:
+### G2. Required epoch training columns
 
 ```text
-loss = -normal_return_objective
-       + lambda * bounded_lower_tail_loss
+training_decisions, loss, policy_gradient
+exposure_policy_gradient, stock_policy_gradient, exposure_entropy
+probability_bce, relative_ranking_loss, l2, grad_norm
+baseline, exposure_head_gradient_norm
+mean_exposure_slots, all_cash_action_fraction
+exposure_level_0 ... exposure_level_K
 ```
 
-Do not average only a few crisis months and call the result stable. Report the
-tail directly, but fit the penalty with one fixed coefficient and multiple
-seeds.
+### G3. Required performance columns
 
-### C. Recovery participation constraint
-
-As a second-stage selection rule, require that a candidate model preserve
-recovery returns before promoting it. This is a safer discriminator than
-trying to encode all desired behavior into one reward:
+For every epoch and seed:
 
 ```text
-promote if bear_drawdown improves
-       and recovery compounded return >= 90% of control
+calibration_terminal_value, calibration_return
+calibration_sharpe, calibration_sortino
+validation_terminal_value, validation_return
+validation_sharpe, validation_sortino
+validation_max_drawdown, validation_average_drawdown
+validation_monthly_cvar_5, validation_negative_month_fraction
+selection_coverage, mean_exposure, exposure_churn
+all_cash_decisions, partial_cash_decisions
+average_holdings, average_turnover, cumulative_costs
+unavailable_fills, unaffordable_fill_count
+best_calibration, best_development
 ```
 
-## 6. Focus training on specific periods
-
-Training "mainly on 2008" is unlikely to generalize. Financial data has many
-observations but few independent market crises.
-
-### Safer method: bounded sample weights
-
-Define point-in-time period weights from known-at-time features, not from
-future labels:
-
-- high market drawdown;
-- low market breadth;
-- high realized volatility; or
-- negative trailing 63-session basket trend.
-
-Use a strict cap such as 1.0 to 2.0, report effective sample size, and
-compare:
-
-1. current uniform training;
-2. one weighting rule;
-3. the same rule with one alternative cap.
-
-Do not use large weights for a handful of calendar dates. That can make the
-model memorize a single crisis rather than learn a risk state.
-
-### Curriculum option
-
-A later experiment can begin epochs on ordinary mixed data, then gradually
-increase the maximum bear-sample weight. This is less likely to destabilize
-the optimizer than excluding normal periods. It is still a secondary
-experiment because sample weighting cannot repair the missing cash-action
-gradient.
-
-### Explicit period loss
-
-If the training system ultimately supports multiple losses, report separate
-contributors:
-
-- stock BCE;
-- stock ranking;
-- stock-versus-cash ranking;
-- exposure-head policy gradient;
-- downside auxiliary BCE; and
-- drawdown penalty.
-
-Report both the unscaled values and gradient norms. It is much easier to
-diagnose a model when "focused on bears" means a measurable 1.5-times loss
-contribution, not an anecdotal impression after changing six settings.
-
-## 7. Regime-conditioned architecture
-
-The simplest regime model is not a separate recurrent network. It is:
+For each fixed window in `regimes.json`, add:
 
 ```text
-shared stock encoder
-       -> stock rank
-global market encoder
-       -> exposure soft gate
+<regime>_<window_id>_decision_count
+<regime>_<window_id>_traded_return
+<regime>_<window_id>_control_return
+<regime>_<window_id>_return_ratio
+<regime>_<window_id>_traded_max_drawdown
+<regime>_<window_id>_control_max_drawdown
+<regime>_<window_id>_sharpe
+<regime>_<window_id>_sortino
+<regime>_<window_id>_mean_exposure
+<regime>_<window_id>_cumulative_costs
 ```
 
-Only after that works should a mixture-of-experts model be considered. A
-mixture of experts could have "normal" and "stressed" exposure experts, with
-a continuous gate based on market state. The gate must be soft and
-differentiable. A hard switch will often detect a bear after some losses and
-then miss the first recovery moves.
+Regime metrics used for ranking must be calculated from the permitted
+development-validation mask. Full-history regime metrics can be generated for
+diagnostics only and must be stored under an `exploratory_*` prefix. Never use
+an exploratory fixed-window value as a checkpoint-selection or promotion
+metric.
 
-This is a higher-variance solution because there are only a few independent
-regime events. It is not the first architecture experiment.
+If a prerequisite metric is unavailable, use an empty CSV value and a
+machine-readable reason in JSON. Do not use zero, `NaN`, or infinity as a
+success-shaped fallback.
 
-## 8. Long/short portfolio
+### G4. `decision-metrics.csv`
 
-Shorting is different from predicting a fall.
-
-A useful down probability can remain entirely long/cash:
+One row per seed, epoch, decision, and fill attempt must include:
 
 ```text
-high P(down) -> hold cash or reduce exposure
+decision_date, fill_date, segment
+regime, regime_window_id
+exposure_slots, exposure_probability, exposure_entropy
+stock_count, stock_symbols
+cash_slots, desired_cash_weight, actual_cash_weight
+previous_exposure_slots, exposure_change
+turnover, gross_traded_notional, costs
+reward, account_value_before, account_value_after
+ineligible_count, unavailable_fill_count
+status, inverse_cash_indicator
 ```
 
-A short portfolio needs new behavior:
+`inverse_cash_indicator` may be blank. Its source run ID and SHA-256 must be
+present in the run manifest whenever it is populated.
 
-- negative share quantities or a separate short account;
-- borrow availability and fees;
-- margin and leverage constraints;
-- mark-to-market and rebalance logic for losses on rising shorts;
-- position-size symmetry around a neutral portfolio; and
-- separate failure and liquidation rules.
+## H. Required plots
 
-Without those pieces, a simulated short return can look much better than a
-tradable result. The recommended first experiment is a long/cash exposure
-head plus cash ranking. A later long/short experiment should start with a
-small, market-neutral paper portfolio and explicit borrow/slippage
-assumptions, not a rewrite hidden inside the current long-only environment.
+All plots are generated by an implementation-owned report module, not by a
+one-off notebook.
 
-## Proposed implementation sequence
+### H1. Per-epoch plot
 
-### Phase 0: freeze and instrument
+For every retained epoch:
 
-- Record the intended sigmoid-training/clipped-logit-evaluation score contract
-  and add threshold/selection-count regression tests if coverage is missing.
-- Regenerate and record the frozen control using that contract; reports from
-  materially different resolved settings remain separate experiments.
-- Record config, data hashes, seeds, train/validation boundary, checkpoint
-  selection rule, and code revision.
-- Record `split_mode` and `validation_lookback_policy`; use `walk-forward` for
-  any result presented as deployment-like.
-- Define a small preregistered set of explicit train/validation windows rather
-  than implying the code automatically generates rolling-origin folds.
-- Add fixed period definitions used only for reporting:
-  - drawdown/bear;
-  - trough and first 12 recovery sessions/months;
-  - ordinary positive market;
-  - high-volatility correction.
-- Report:
-  - terminal value;
-  - maximum and average drawdown;
-  - 5th-percentile monthly return;
-  - bear return;
-  - recovery return;
-  - all-cash and partial-cash exposure;
-  - turnover and costs;
-  - stock BCE and ranking accuracy.
+- traded portfolio value;
+- equal-weight eligible-basket benchmark;
+- fixed-regime background bands;
+- desired and actual cash percentage in a lower panel;
+- optional inverse cash indicator as a dashed diagnostic line;
+- drawdown in a second lower panel;
+- selected seed/epoch, config hash, and "exploratory" or holdout role label.
 
-No hyperparameter should be selected on final holdout data.
+Use raw executable prices for buy/sell actions and retain the current
+repaired-mark distinction for exploratory valuation.
 
-### Phase 1: action-space parity
+### H2. Combined profit overlay
 
-- Add a categorical or ordinal exposure head.
-- Include cash and partial exposure in training and evaluation.
-- Keep the existing stock BCE and stock ranking losses unchanged.
-- Add deterministic action tests for 0, 1, and `number_stocks` slots.
-- Compare exposure head on versus the current control across identical
-  seeds.
+One plot must overlay:
 
-### Phase 2: global market context
+- frozen control;
+- candidate best-calibration checkpoint;
+- candidate best-development checkpoint;
+- best-profit epoch subject to development guardrails;
+- best-consistency epoch;
+- equal-weight benchmark; and
+- all-epoch candidate histories in low-opacity gray.
 
-- Add market trend, drawdown, breadth, and realized volatility.
-- Keep the stock feature dimension separate from the global context
-  dimension.
-- Run context with no learned exposure change, then with the exposure head.
-- Use soft gates; reject hard binary regime rules unless separately superior.
+Every overlaid candidate must use the same initial value and permitted
+evaluation dates.
 
-### Phase 3: cash-relative targets
+### H3. Consistency overlay
 
-- Add stock-versus-cash pairwise pairs.
-- Add an optional downside-probability head behind a default-off config flag.
-- Run cash ranking and downside-head experiments separately.
+Generate one normalized plot by fixed regime:
 
-### Phase 4: downside-aware objective
+- bull, neutral, and bear panels;
+- control, best profit, and best consistency;
+- panel return and maximum drawdown annotations;
+- exposure/cash overlay beneath each panel; and
+- a 90% guardrail line for each control-return ratio.
 
-- Add one bounded drawdown term.
-- Tune at most one coefficient per explicit validation split.
-- Do not combine CVaR, drawdown, Sortino, and multiple sample weights in the
-  same first experiment.
+The "best consistency" line is descriptive. It cannot override failed
+profit/guardrail constraints during promotion.
 
-### Phase 5: advanced research
+### H4. Epoch scatter
 
-Only if earlier phases leave a bear-market gap:
+Plot terminal validation profit on the y-axis, worst regime-to-control return
+ratio on the x-axis, and marker size by turnover/cost. Mark the 90% bull and
+neutral constraint and the 20% bear improvement threshold. Every seed and
+epoch must appear, not only selected checkpoints.
 
-- bounded regime sample weights;
-- a curriculum from mixed periods toward higher bear weighting;
-- a soft mixture of exposure experts.
+## I. Evaluation and checkpoint selection
 
-Bear-only training is removed from the active roadmap because it is
-inconsistent with preserving recovery behavior. Long/short remains a
-separate future research track and should not begin until borrow, margin, and
-short-position accounting have their own validated design.
+### I1. Paired runs
 
-## Ablation matrix
+Five explicit chronological train/validation split configurations must be
+preregistered before running candidates. The control and candidate must use:
 
-| Run | Exposure head | Market context | Stock/cash rank | Down head | Drawdown reward |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Frozen baseline | no | no | no | no | current |
-| E1 | yes | no | no | no | current |
-| E2 | yes | yes | no | no | current |
-| E3 | yes | yes | yes | no | current |
-| E4 | yes | yes | yes | yes | current |
-| E5 | yes | yes | yes | one selected | bounded |
+- the same five splits;
+- the same seed list;
+- the same withheld symbols;
+- the same panel and hashes;
+- the same costs and fills;
+- the same epoch count; and
+- the same allowed checkpoint classes.
 
-Each row is a separate paired-seed and paired-split experiment. E5 is not a
-substitute for observing E1-E4.
+The five splits are repeated paired checks, not five independent economic
+crises.
 
-## Promotion and stop rules
+### I2. Guardrail calculation
 
-Promote a change only when it:
+For each split and regime window:
 
-- improves the paired bear metric in at least 4 of 5 explicit split runs;
-- keeps recovery and normal-period compounded return at at least 90% of the
-  control;
-- reduces turnover or demonstrates that added cost is already reflected and
-  acceptable;
-- does not depend on selecting only one final epoch or seed; and
-- passes a preregistered untouched holdout.
+- `control_return` and `candidate_return` are compounded over permitted
+  decisions;
+- `bull_retention = candidate_return / control_return` only when both returns
+  are positive; otherwise use the absolute terminal-value ratio and report
+  the exact formula used;
+- a candidate passes bull or neutral if retained traded profit is at least 90%
+  of control;
+- bear loss improvement is calculated from loss magnitude when the control
+  return is negative; and
+- a candidate also corroborates the bear result with a lower maximum drawdown
+  magnitude or an explicitly documented loss-as-positive control.
 
-Stop an experiment when:
+No aggregate may average away a failed fixed window without retaining the
+window-level failure in the report.
 
-- the exposure head rarely uses its defensive levels;
-- all-cash becomes the stable action in normal markets;
-- recovery return falls below 90% of control;
-- performance is supported by one calendar crisis only;
-- the gain disappears after realistic costs; or
-- several risk objectives are tuned until the development history passes.
+### I3. Profit and consistency ranking
 
-## Practical interpretation of the literature
+After hard guardrails:
 
-Published work provides strong reasons to test the first mechanisms, but not
-a guarantee that they will work on this dataset.
+1. `best_profit` is the candidate epoch with highest permitted validation
+   terminal value.
+2. `best_consistency` is the candidate epoch with highest worst
+   regime-to-control ratio, then highest average regime ratio.
+3. Promotion requires profit and consistency to survive the 4-of-5 split gate.
+4. Ties use lower maximum drawdown, then lower cumulative cost, then smaller
+   epoch number.
 
-- Market-state conditioning is plausible because cross-sectional momentum
-  behaves differently after up and down markets. The downside is delayed
-  regime detection and missed rebounds [1, 2].
-- Volatility scaling is a reasonable risk control, but evidence for broad,
-  out-of-sample improvement is mixed [3, 4]. Treat it as an exposure control,
-  not guaranteed alpha.
-- Absolute long-versus-cash trend and position sizing have substantial
-  precedent in time-series momentum and neural momentum work [5, 6].
-- Ranking losses are better aligned than classification for selecting a top
-  group of stocks, because the trading action is itself a ranking operation
-  [7, 8].
-- Drawdown and lower-tail penalties directly address loss concentration, but
-  their gradients are noisy with monthly observations. Bounded, one-sided
-  objectives and multiple seeds are important [6, 9].
-- Sample weighting can make hard cases more visible, but it does not create
-  independent crash observations [10].
+The agent must not optimize the consistency formula against the holdout or
+change this tie order after candidate results are inspected.
 
-## References
+## J. Test plan
 
-1. Kent Daniel and Tobias J. Moskowitz. “Momentum Crashes.” *Journal of
-   Financial Economics* 122(2), 2016, 221-247.
-   [DOI: 10.1016/j.jfineco.2015.12.002](https://doi.org/10.1016/j.jfineco.2015.12.002).
-   Most relevant to the observed bear-then-rebound pattern and the danger of
-   defensive rules that miss the recovery.
+Add focused tests before each integration stage. At minimum:
 
-2. Michael J. Cooper, Roberto C. Gutierrez Jr., and Allaudeen Hameed.
-   “Market States and Momentum.” *Journal of Finance* 59(3), 2004,
-   1345-1365.
-   [DOI: 10.1111/j.1540-6261.2004.00665.x](https://doi.org/10.1111/j.1540-6261.2004.00665.x).
-   Supports conditioning a strategy on the prior market state.
+### Policy tests
 
-3. Alan Moreira and Tyler Muir. “Volatility-Managed Portfolios.” *Journal of
-   Finance* 72(4), 2017, 1611-1644.
-   [DOI: 10.1111/jofi.12513](https://doi.org/10.1111/jofi.12513).
-   Motivation for using lagged volatility to scale exposure.
+In `tests/test_policy_training.py`:
 
-4. Scott Cederburg, Michael S. O'Doherty, Feifei Wang, and Xuemin Yan. “On
-   the Performance of Volatility-Managed Portfolios.” *Journal of Financial
-   Economics* 138(1), 2020, 95-117.
-   [DOI: 10.1016/j.jfineco.2020.04.015](https://doi.org/10.1016/j.jfineco.2020.04.015).
-   Important counter-evidence: volatility scaling is not uniformly reliable
-   out of sample.
+- exposure logits have shape `(K + 1)`;
+- all exposure levels have finite sampled probability;
+- exposure level zero has a finite, negative log probability when enabled;
+- zero exposure has an empty stock action and valid gradient;
+- joint action log probability equals the sum of components;
+- the sampler never repeats a stock index;
+- the sampler masks exposure levels above eligible support;
+- CPU and MPS sampling remain reproducible for fixed seeds;
+- legacy stock-only output and checkpoint fixtures remain unchanged.
 
-5. Tobias J. Moskowitz, Yao Hua Ooi, and Lasse Heje Pedersen. “Time Series
-   Momentum.” *Journal of Financial Economics* 104(2), 2012, 228-250.
-   [DOI: 10.1016/j.jfineco.2011.11.003](https://doi.org/10.1016/j.jfineco.2011.11.003).
-   Supports an asset-versus-cash or signed positioning decision, not just
-   cross-sectional ranking.
+### Training tests
 
-6. Bryan Lim, Stefan Zohren, and Stephen Roberts. “Enhancing Time-Series
-   Momentum Strategies Using Deep Neural Networks.” *Journal of Financial
-   Data Science* 1(4), 2019.
-   [arXiv:1904.04912](https://arxiv.org/abs/1904.04912).
-   Directly relevant to learning exposure and position sizing while optimizing
-   a portfolio-level risk objective.
+- fixed mode reproduces the existing update/checkpoint fixture;
+- learned zero exposure contributes nonzero policy-gradient input;
+- learned partial exposure produces `K`-slot Selection cash weights;
+- all-cash actions can be followed by recovery exposure without state errors;
+- excluded/unavailable stocks are masked before sampling;
+- a learned episode's exposure and stock gradient norms are finite;
+- checkpoint round-trip reproduces action, RNG state, and next update.
 
-7. Daniel Poh, Bryan Lim, Stefan Zohren, and Stephen Roberts. “Building
-   Cross-Sectional Systematic Strategies by Learning to Rank.” 2020.
-   [arXiv:2012.07149](https://arxiv.org/abs/2012.07149).
-   Supports pairwise/listwise ranking when the final action is a ranked stock
-   portfolio.
+### Selection and accounting tests
 
-8. Christopher J. C. Burges, Tal Shaked, Erin Renshaw, et al. “Learning to
-   Rank Using Gradient Descent.” *Proceedings of ICML*, 2005.
-   [PMLR paper](https://proceedings.mlr.press/r5/burges05a.html).
-   Background for the pairwise logistic ranking formulation.
+In `tests/test_selection.py`, `tests/test_environment.py`, and evaluation
+tests:
 
-9. R. Tyrrell Rockafellar and Stanislav Uryasev. “Optimization of
-   Conditional Value-at-Risk.” *Journal of Risk* 2(3), 2000, 21-42.
-   [DOI: 10.21314/JOR.2000.038](https://doi.org/10.21314/JOR.2000.038).
-   Methodological background for lower-tail risk objectives.
+- decoder argmax selects 0, partial, and full exposure;
+- exact slot and cash weights sum to one;
+- ties resolve consistently;
+- whole-share affordability still creates cash remainder;
+- costs and turnover are calculated from actual quantities;
+- unavailable fill and unavailable holding paths remain explicit;
+- no negative or fractional share can enter the active path.
 
-10. Tsung-Yi Lin, Priya Goyal, Ross Girshick, Kaiming He, and Piotr Dollár.
-    “Focal Loss for Dense Object Detection.” *ICCV*, 2017.
-    [arXiv:1708.02002](https://arxiv.org/abs/1708.02002).
-    Generic evidence that hard-example reweighting can redirect supervised
-    gradients; it is not finance-specific evidence.
+### Report and CSV tests
 
-11. Shihao Gu, Bryan Kelly, and Dacheng Xiu. “Empirical Asset Pricing via
-    Machine Learning.” *Review of Financial Studies* 33(5), 2020, 2223-2273.
-    [DOI: 10.1093/rfs/hhaa009](https://doi.org/10.1093/rfs/hhaa009).
-    Broad evidence that nonlinear models can improve monthly cross-sectional
-    stock prediction, especially in evaluation that respects ranking.
+- CSV contains every config and metric column;
+- one row replaces only the same run/seed/epoch tuple;
+- fixed-regime dates are inclusive;
+- missing windows are marked unavailable rather than zero;
+- external/private paths are not copied into committed aggregate schemas;
+- plots contain control, candidate profit, consistency, benchmark, regime, and
+  exposure overlays; and
+- inverse indicator absence does not prevent report generation.
 
-12. Andrew Ang and Geert Bekaert. “International Asset Allocation with
-    Regime Shifts.” *Review of Financial Studies* 15(4), 2002, 1137-1187.
-    [DOI: 10.1093/rfs/15.4.1137](https://doi.org/10.1093/rfs/15.4.1137).
-    Foundational support for treating high-volatility/low-return states
-    separately, with the caveat that filtered regimes lag and are estimated.
+## K. Agent execution sequence
+
+The implementation should proceed in small, independently verifiable commits.
+Do not commit trained artifacts.
+
+1. **Bootstrap and issue**
+   - verify the repository and branch;
+   - create or locate a GitHub issue if maintainer policy requires one;
+   - record the base commit.
+
+2. **Config and tests**
+   - add fixed defaults, validation, and config round-trip tests;
+   - run config-focused tests.
+
+3. **Action policy**
+   - add exposure logits and joint sampler;
+   - run policy tests only.
+
+4. **Training path**
+   - add all-cash and partial exposure gradients;
+   - preserve the fixed-mode fixture;
+   - run training tests.
+
+5. **Inference path**
+   - add learned deterministic decoder;
+   - run selection, environment, and evaluation tests.
+
+6. **Metrics and reports**
+   - add epoch and decision CSVs, regime metrics, and plots;
+   - run CSV/report tests.
+
+7. **Smoke training**
+   - run a tiny synthetic smoke test and one short real-data control/candidate
+     pair with a reduced epoch count; do not tune based on it.
+
+8. **Full paired experiment**
+   - run the five preregistered splits externally;
+   - produce aggregate results;
+   - do not approve holdout yet.
+
+9. **Review and promotion**
+   - inspect the Git diff, test output, manifests, CSV schemas, and plot
+     legends;
+   - verify the current branch is `experiment/learnable-exposure`;
+   - verify the local and remote `main` refs still equal the recorded base
+     commit;
+   - stop before holdout;
+   - require an approved, clean-source holdout execution.
+
+## L. Commands and validation
+
+From the repository root:
+
+```bash
+uv sync --locked
+uv lock --check
+uv run pytest -q tests/test_policy_training.py
+uv run pytest -q tests/test_selection.py tests/test_environment.py
+uv run pytest -q tests/test_full_history.py tests/test_operations.py
+uv run pytaaadl-rl --help
+uv run python -m py_compile pytaaadl_rl/config.py
+uv run python -m py_compile pytaaadl_rl/policy.py
+uv run python -m py_compile pytaaadl_rl/selection.py
+uv run python -m py_compile pytaaadl_rl/training.py
+uv run python -m py_compile pytaaadl_rl/evaluation.py
+uv run python -m py_compile pytaaadl_rl/full_history.py
+git diff --check
+test "$(git branch --show-current)" = "experiment/learnable-exposure"
+test "$(git rev-parse main)" = "$(git rev-parse origin/main)"
+```
+
+The branch checks are mandatory. If `origin/main` legitimately advances, the
+agent must report it and stop; it must not rebase, fetch over, or update
+`main` implicitly or during implementation. After implementation starts, a
+later `main` advance is recorded as an external repository event and is not
+incorporated without a separate maintainer-approved rebase review.
+
+The exact long experiment commands must be generated from the two checked-in
+TOMLs and documented in the branch README/report. A run command must set
+external output roots and must not write generated plots or CSVs into tracked
+source paths.
+
+Use the narrowest focused test after each step. Run the full suite only after
+the complete implementation passes focused tests. Do not run 100-epoch model
+training merely to validate an isolated code change.
+
+## M. External artifact layout
+
+The external run root must be a sibling or configured location outside the Git
+worktree:
+
+```text
+<external-root>/
+  learnable-exposure/
+    <run-id>/
+      config.toml
+      source-manifest.json
+      checkpoints/
+        seed-<seed>-epoch-<epoch>.pt
+      json/
+        seed-<seed>-epoch-<epoch>.json
+      csv/
+        epoch-metrics.csv
+        decision-metrics.csv
+        paired-comparison.csv
+      plots/
+        full-history/
+          seed-<seed>-epoch-<epoch>.png
+        overlays/
+          profit-overlay.png
+          consistency-overlay.png
+          epoch-profit-consistency.png
+```
+
+A committed aggregate file may contain only run IDs, hashes, sanitized
+parameter columns, aggregate metrics, and relative source references. It may
+not contain private paths, model weights, quote data, credentials, or HDF5
+contents.
+
+## N. Stop and rejection rules
+
+Stop or reject the scenario when:
+
+- the exposure head almost always selects full or zero exposure;
+- all-cash becomes persistent in normal or bull validation periods;
+- bull or neutral retained return falls below 90% of control;
+- bear improvement depends on only one seed, epoch, or crisis;
+- the apparent gain disappears after the existing costs;
+- exposure adds churn without a compensated return improvement;
+- a candidate needs the locked holdout to select an epoch;
+- inverse-proxy results must be relabeled as short profit to claim success;
+- the code weakens unavailable-fill, whole-share, no-leakage, or report-price
+  invariants; or
+- the implementation combines this scenario with an unselected market-context,
+  target, reward, weighting, or true-short change.
+
+If the candidate fails, retain the branch, tests, and negative result as
+research evidence. Do not merge a failed strategy into `main` merely because
+the infrastructure is useful.
+
+## O. Holdout approval
+
+The final two complete panel years remain locked. The branch must first pass
+development and artifact audits. A holdout evaluation is permitted only when:
+
+- the branch is a clean source revision;
+- code and config are frozen;
+- checkpoint selection is fixed;
+- `holdout_approved = true` is explicitly set in the approved run;
+- source, data, symbol, and config hashes are recorded; and
+- no result from the holdout is used for retraining or checkpoint retuning.
+
+Any exploratory full-history plot remains labeled exploratory even if it
+contains the final years.

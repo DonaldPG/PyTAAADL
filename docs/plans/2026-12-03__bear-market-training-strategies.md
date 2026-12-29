@@ -1,354 +1,299 @@
-# Bear-market training improvement strategies
+# Bear-market training strategy decision
 
 - Date: 2026-12-03
-- Status: planning only; no implementation approval
-- Scope: improve downside resilience without sacrificing bull-market
-  performance
-- Primary recommendation: implement Strategy 1 first; use Strategy 2 as a
-  likely co-requirement, then test Strategy 3 only as an isolated ablation
+- Updated: 2026-12-28
+- Status: approved planning baseline; implementation not approved or started
+- Selected scenario: learnable cash and partial portfolio exposure
+- Implementation plan:
+  [2026-12-04 bear-market downside learning plan](./2026-12-04__bear-market-downside-learning-plan.md)
+- Scope: improve bear-period protection without sacrificing bull and neutral
+  period profit
 
-## Decision summary
+## Purpose
 
-The current traded model can lose much more than buy-and-hold during severe
-declines because its training action does not match its production action.
-Training samples a Plackett-Luce portfolio from every positive sigmoid
-probability with a threshold of zero and normally selects exactly `K` stocks
-([`training.py`](../../pytaaadl_rl/training.py)). Inference instead uses
-`minimum_selection_probability`, permits fewer than `K` stocks, and permits a
-successful `ALL_CASH` selection
-([`selection.py`](../../pytaaadl_rl/selection.py)). In the current tagged
-configuration the inference threshold is `0.55`
-([`rl-experiment-Pp75.toml`](../../rl-experiment-Pp75.toml)).
+This document records the scenario decision after reviewing the current `main`
+branch and `experiment/short-only`. The companion implementation plan turns
+that decision into an agent-executable specification.
 
-The largest structural problem is therefore not merely insufficient
-exploration. The training policy does not receive policy-gradient
-credit for a cash or reduced-exposure decision. A policy can still change
-its threshold-crossing probabilities through BCE and ranking losses, but its
-sampled portfolio objective cannot directly learn when not to invest.
+This is experimental educational research, not financial advice. A backtest
+or a favorable model-selection result does not establish a guaranteed or
+tradable investment result.
 
-This plan proposes exactly three strategies:
+## Approved decisions
 
-1. add an explicitly learnable cash/exposure action;
-2. add point-in-time market-regime context and regime-balanced importance
-   weighting;
-3. replace the overlapping risk bonus with a bounded downside objective.
+The following decisions were supplied before planning began:
 
-The three estimates below are research forecasts, not measured or calibrated
-probabilities. No repository artifact supports a 70% probability that any
-standalone strategy will produce the requested long-horizon gain.
+| Decision | Approved value |
+| --- | --- |
+| Scenario branches | `experiment/learnable-exposure` only |
+| Primary selection rule | Maximize traded portfolio profit subject to fixed bull, neutral, and bear guardrails |
+| Use of `experiment/short-only` | Treat the inverse-return result as a possible cash/partial-cash indicator; do not treat it as a short account |
+| Regime definition | Preregistered historical date ranges |
+| Generated artifacts | Keep checkpoints, PNGs, and full CSVs outside Git; commit reproducible config, code, schema definitions, manifests, and small aggregate summaries |
+| Promotion gate | Existing gate: 4 of 5 paired splits, at least 90% of control bull/neutral or recovery return, and at least 20% bear-loss or drawdown improvement |
 
-## Independent two-agent review
+No market-context, ranking, sample-weighting, downside-objective, or true-short
+scenario branch is approved in this plan. If another scenario is approved
+later, it must receive a new branch created directly from `main`.
 
-A second Copilot agent reviewed the code, the tagged configuration, and the
-three proposed strategies. The planner and independent reviewer iterated to
-the following bounded estimates.
+## Branch comparison
 
-| Strategy | Planner estimate | Independent reviewer | Agreed planning range |
-| --- | ---: | ---: | ---: |
-| 1. Learnable cash/exposure action | 42% | 40% | 35-50% |
-| 2. Regime context and balanced weighting | 35% | 32% | 25-40% |
-| 3. Bounded downside objective | 25% | 22% | 20-30% |
+### `main`
 
-Here, the probability means:
+`main` currently:
 
-> the probability that a well-executed standalone strategy increases
-> out-of-sample 25-year cumulative terminal traded value by at least 20%
-> relative to the current method, while bull-period compounded return remains
-> at least 90% of the current method.
+- trains stock ranking with threshold BCE, optional RankNet, and cost-aware
+  REINFORCE;
+- samples exactly as many eligible stocks as possible, normally filling every
+  slot because Plackett-Luce sampling uses a cutoff of zero;
+- permits fewer than the configured slot count at deterministic inference by
+  applying `minimum_selection_probability`;
+- can reach all cash at deterministic inference without giving an all-cash
+  policy-gradient term to the corresponding training action;
+- retains whole-share accounting, modeled costs, explicit unavailable fills,
+  and cash remainders; and
+- already writes per-epoch full-history CSV rows and optional plots, but does
+  not report fixed-regime exposure behavior or complete training parameters
+  per epoch.
 
-The requested condition was not met: neither agent is at least 70% confident
-that any strategy has at least a 70% probability of achieving that result.
-The maximum agreed point estimate is 40-42%. Claiming otherwise would
-manufacture confidence from no 25-year out-of-sample evidence.
-
-What both agents do agree on with at least 70% confidence is that:
-
-- the current train/inference action mismatch is real;
-- Strategy 1 is the most causally aligned intervention;
-- Strategy 2 will be substantially less useful until the policy can receive
-  gradient for cash or exposure decisions;
-- the estimates are too uncertain to be used as performance promises;
-- a result must be promoted only after a preregistered rolling-origin
-  evaluation, not after tuning on the current development years.
-
-## Strategy 1: explicit learnable cash or exposure action
-
-### Proposed change
-
-Give the policy an explicit, stochastic exposure decision in training:
+The central defect is therefore not a lack of stock-ranking outputs. It is an
+action-space mismatch:
 
 ```text
-exposure in {0/K, 1/K, ..., K/K}
-then select that many stocks with Plackett-Luce sampling
+training:    select stocks and normally use all K slots
+inference:   apply a stock-score threshold and choose 0 through K slots
 ```
 
-An equivalent compact design is an exposure head with a categorical
-distribution and a conditional stock-ranking sampler. `0/K` is a genuine
-action whose log probability enters the policy-gradient term. Inference uses
-the corresponding deterministic exposure rule, not a separate probability
-threshold whose behavior cannot be sampled during training.
+The inference action is allowed, but stochastic training does not give that
+cash or partial-exposure decision a complete, differentiable action
+probability.
 
-The exposure policy needs a market-wide state. At minimum, calculate past-only
-broad-market or eligible-basket trend, breadth, realized volatility, and
-drawdown. Do not use future benchmark outcomes.
+### `experiment/short-only`
 
-### Strengths
+The reviewed branch is not a true short-account implementation. It adds
+`strategy.price_mode = "inverse_daily_returns"`, which replaces each raw
+daily adjusted-close factor with its reciprocal. The resulting positive proxy
+series drives features, labels, fills, portfolio marks, rewards, and reports.
+This is useful for inverse-return research, but it does not model:
 
-- Directly repairs the training/inference action-space mismatch.
-- Gives bearish behavior explicit credit when avoiding losses and explicit
-  blame when missing recoveries.
-- Supports partial cash rather than forcing a binary all-stock/all-cash choice.
-- Keeps the existing stock encoder and pairwise ranking objective useful.
-- Aligns REINFORCE with whole-account, cost-aware accounting.
+- borrow availability or lendable shares;
+- borrow fees or recalls;
+- negative share quantities;
+- margin requirements or leverage;
+- mark-to-market losses and margin calls;
+- short liquidation; or
+- asymmetric short payoff and position limits.
 
-### Weaknesses
+Its report reproduces ten selected inverse-proxy runs and compares three fixed
+periods. The reported evidence is useful only as exploratory model-selection
+evidence:
 
-- Monthly training provides few independent decisions, so REINFORCE variance
-  will be high.
-- A separate exposure head increases optimization and checkpoint complexity.
-- Cash can become a local optimum if stock BCE/ranking gradients overwhelm the
-  exposure gradient.
-- Greedy or quantile inference must be designed and tested separately from
-  stochastic training.
-- The existing development-validation and adaptive-label feedback can cause
-  selection bias unless nested or held out.
+- 2007-2008 (bear-like);
+- 2015 (neutral-like); and
+- 2021-2022 (bear-like).
 
-### Risks
+The best listed aggregate run has high exploratory results, but the report
+explicitly selects among checkpoints and periods using full-history
+development results. It is not an untouched holdout result and must not be
+used to set the exposure branch's checkpoint or tune hyperparameters.
 
-- Repeated defensive misses after a market trough can erase crisis savings.
-- Month-to-month exposure oscillation can increase costs and whipsaw.
-- The exposure and stock-selection heads can become poorly calibrated relative
-  to each other.
-- Changing the action interface can invalidate old checkpoint/resume state.
-- A 0% exposure action can receive support only if the accounting path and
-  excluded-symbol behavior are also correct.
+For this plan, inverse-model output is therefore a **diagnostic overlay or
+potential risk-off indicator only**. It may suggest that the long/cash policy
+should hold cash or reduce exposure. It must never be relabeled as a tradable
+short or counted as short profit.
 
-### Opportunities
+## Selected scenario
 
-- Add entropy regularization or a nonzero final exploration floor only to the
-  exposure distribution.
-- Add a turnover or hysteresis cost in the sampled environment.
-- Learn conservative transitions from risky to cash while requiring stronger
-  evidence to re-enter.
-- Compare binary cash decisions with a 0-to-`K` exposure ladder; prefer the
-  smallest model that improves paired out-of-sample folds.
+### Learnable cash and partial exposure
 
-### Difficulty and implementation notes
-
-- **Difficulty:** high (8/10).
-- **Complexity:** high.
-- Update the policy output contract, sampled-action type, action log
-  probability, checkpoint schema, and resumed-state validation.
-- Make all-cash and partial-exposure cases contribute to policy gradient.
-- Version the inference decoder and selection interface explicitly.
-- Add unit tests for action support, log probabilities, costs, no-stock
-  actions, and exposure transitions.
-- Run seeded A/B experiments before enabling by default.
-
-### Probability estimate and falsification gate
-
-- Agreed estimate: **35-50%**; point estimate approximately **40%**.
-- Reject the strategy if cash/low-exposure actions are inactive on bearish
-  decisions, the bear-period compounded result improves in fewer than 3 of 5
-  fixed folds, or aggregate bull-period return falls below 90% of the control.
-
-## Strategy 2: point-in-time regime context plus regime-balanced weighting
-
-### Proposed change
-
-Add a versioned market-context vector available at the decision date:
-
-- 21-, 63-, and 252-session basket return;
-- 21-session annualized basket volatility;
-- fraction of eligible stocks above their 21-, 63-, and 252-session moving
-  averages;
-- drawdown from the trailing 252-session basket peak;
-- recent downside dispersion or lower-tail breadth.
-
-Normalize these values only on the training fold. Pass them through the
-global-context branch and retain actual account state as separate inputs.
-
-Then compare:
-
-1. no regime context;
-2. regime context only;
-3. regime context plus bounded importance weighting for scarce bearish
-   decisions.
-
-Do not replay stale REINFORCE trajectories. If episodes are sampled online,
-use preregistered per-episode importance weights derived only from the
-decision-date state. Clamp weights and report effective sample size.
-
-### Strengths
-
-- Gives the policy information that individual-stock features do not fully
-  provide.
-- Trend, breadth, volatility, and drawdown are interpretable and available
-  before a trading decision.
-- Balanced weighting can increase optimization pressure from rare crisis
-  observations.
-- Context-only can be tested with a moderate architectural change.
-- A bull/bear ablation makes failure easier to diagnose than changing several
-  objective terms at once.
-
-### Weaknesses
-
-- Oversampling does not create independent historical crisis examples.
-- Weighting can overfit 2008-like markets and weaken ordinary bull performance.
-- A current symbol list or recomposed eligible basket can be survivorship
-  biased.
-- Feature correlation and normalization shift can be substantial across
-  rolling folds.
-- Without Strategy 1, this signal still depends on shifting stock
-  probabilities below the inference threshold; it cannot directly learn cash.
-
-### Risks
-
-- Defining a regime with future returns would leak the target.
-- Large crisis weights can destabilize REINFORCE gradients.
-- The model can specialize to slow crashes and miss abrupt corrections.
-- Historical market composition may not match a point-in-time tradable index.
-- Validation-based feature or weight tuning can turn this into selection
-  bias rather than generalization.
-
-### Opportunities
-
-- Use a market-wide gate to modulate the exposure head from Strategy 1.
-- Test symmetric weighting by both bearish and bullish regimes so bull
-  robustness is part of the optimization target.
-- Report feature importance and performance by transition type: bull, bear,
-  trough recovery, and ordinary correction.
-- Treat rare-regime performance as a conditional test rather than pooling it
-  into a single mean metric.
-
-### Difficulty and implementation notes
-
-- **Difficulty:** medium (6/10).
-- **Complexity:** moderate, with strict data-governance requirements.
-- Extend feature construction, normalization, policy dimensions, config,
-  manifests, and backward checkpoint compatibility.
-- Define and version the basket/regime source.
-- Store raw feature values and regime weights in training diagnostics.
-- Use one fixed weighting cap and report how often it is reached.
-- Run context-only and context-plus-weighting separately.
-
-### Probability estimate and falsification gate
-
-- Agreed estimate: **25-40%**; point estimate approximately **32-35%**.
-- Reject the weighted variant unless it outperforms context-only on paired
-  bearish folds without reducing aggregate bull return below 90% of control.
-  Reject the strategy overall if it improves bear performance in fewer than 3
-  of 5 fixed folds.
-
-## Strategy 3: bounded downside-aware portfolio objective
-
-### Proposed change
-
-Replace, rather than stack on top of, the current trajectory-wide risk bonus
-with a preregistered, bounded penalty. A suitable first experiment is:
+The policy will make one joint portfolio decision:
 
 ```text
-objective_t = absolute cost-aware monthly log return
-              - lambda * bounded_excess_drawdown_shortfall_t
+1. sample exposure_slots in {0, 1, ..., K}
+2. sample exactly exposure_slots stocks without replacement
+3. assign one conceptual slot to each selected stock
+4. assign K - exposure_slots slots to cash
+5. use the complete joint log probability in REINFORCE
 ```
 
-The drawdown shortfall should be measured from the policy account's running
-peak and smoothly bounded, for example with `log1p`, and scaled so its typical
-range is comparable to the monthly growth reward. Keep current transaction
-costs and turnover accounting. Report terminal value, maximum drawdown,
-lower-tail return, CVaR, and negative-month count separately.
+The exposure logits answer a different question from stock logits:
 
-Do not call a zero-return cash baseline a new advantage signal: cash already
-earns zero in the simulator, so subtracting it from absolute return changes
-nothing. The substantive change is the downside or drawdown term.
+```text
+Stock head:    Which eligible stocks rank highest?
+Exposure head: How many of K whole-share conceptual slots should be active?
+```
 
-### Strengths
+The exposure decision will initially use the existing point-in-time global
+account context:
 
-- Directly targets the reported failure mode.
-- Penalizes persistent capital loss rather than only monthly volatility.
-- Bounded penalties avoid extreme values from near-zero downside deviation.
-- Lower implementation risk than a new action-space design.
-- Produces interpretable pre-registered ablations for one coefficient.
+- cash fraction;
+- eligible-universe fraction; and
+- prior turnover.
 
-### Weaknesses
+Adding market-wide trend, breadth, volatility, drawdown, or a regime classifier
+is out of scope. It would create a second scenario and require another branch.
 
-- It does not create a learnable all-cash action.
-- Drawdown and CVaR estimates are noisy with few monthly crisis decisions.
-- The optimizer can become too defensive around troughs and miss bull
-  recoveries.
-- Existing checkpoint and adaptive-threshold selection already depend on
-  risk-oriented metrics, so another risk term can duplicate rather than add
-  information.
-- A drawdown penalty can penalize temporary bull-market volatility and
-  discourage participation.
+## Independent branch topology
 
-### Risks
+The branch must be created directly from the current approved `main`:
 
-- Coefficient tuning can overfit the small number of bear regimes.
-- Combining drawdown, Sortino, and excess-return terms makes attribution
-  ambiguous.
-- A bounded transform can underweight the most damaging tail events.
-- A long-horizon bonus added identically to every step can provide poor
-  temporal credit assignment.
+```bash
+git fetch origin main
+test "$(git rev-parse main)" = "$(git rev-parse origin/main)"
+git switch -c experiment/learnable-exposure "$(git rev-parse main)"
+```
 
-### Opportunities
+The branch must not be created from, merged with, or rebased onto
+`experiment/short-only`. The short-only branch remains a read-only research
+reference. If a later implementation needs a small inverse diagnostic, it must
+reimplement and test the minimum diagnostic independently on this branch.
 
-- Use delayed or rolling return-to-go for a penalty attributable to the
-  action that created exposure.
-- Test a one-sided drawdown threshold so ordinary volatility is unaffected.
-- Pair the objective with Strategy 1 so the exposure head has both downside
-  and recovery information.
-- Use CVaR only as a reporting and checkpoint constraint after a simpler
-  drawdown experiment has passed.
+`main` is an immutable base during scenario implementation. After creating and
+switching to `experiment/learnable-exposure`, the agent may not edit files,
+commit, push, merge, rebase, reset, or generate run outputs while `main` is
+checked out. Any checkout of `main` ends the implementation session until the
+branch-safety gate is passed again. Merging through a reviewed pull request is
+outside the autonomous implementation workflow and requires separate maintainer
+approval.
 
-### Difficulty and implementation notes
+The branch is complete only when it can merge cleanly to its originating
+`main` commit or to a later explicitly reviewed rebase. Its control run must
+not contain any candidate-only code path.
 
-- **Difficulty:** medium (4/10 for an isolated reward experiment; 6/10 once
-  checkpoint and adaptive-threshold logic are included).
-- **Complexity:** moderate.
-- Version the reward and scoring contract in config and checkpoints.
-- Log unscaled components and gradient contributions, including existing
-  probability and ranking losses.
-- Test finite behavior with zero, flat, continuously rising, and crashing
-  account paths.
-- Test one coefficient per run; do not tune multiple risk terms jointly on
-  the same validation set.
+## Primary research questions
 
-### Probability estimate and falsification gate
+The selected experiment must answer:
 
-- Agreed estimate: **20-30%**; point estimate approximately **22-25%**.
-- Reject the experiment if median maximum drawdown or lower-tail return does
-  not improve, if terminal value improves in fewer than 3 of 5 folds, or if
-  aggregate bull-period return is below 90% of control.
+1. Does a learned exposure action improve a preregistered bear-period metric
+   without falling below the retained bull or neutral return guardrails?
+2. Does the exposure head receive a measurable policy-gradient path for
+   all-cash and partial-cash actions?
+3. Does stochastic exposure use the same 0-through-`K` action support as
+   deterministic evaluation?
+4. Is the result stable across paired seeds and the five fixed split
+   configurations, rather than being one favorable epoch or seed?
+5. Does an optional inverse-proxy agreement overlay add useful evidence for
+   cash behavior without changing execution accounting or being presented as
+   a short return?
 
-## Recommended experiment order
+## Preregistered regime periods
 
-1. **Baseline freeze:** record the current config hash, data hashes, fixed
-   seed set, checkpoint-selection policy, and per-regime metrics.
-2. **Strategy 1 A/B:** compare the existing fixed-`K` sampler with learnable
-   exposure and otherwise identical data, objective, and seeds.
-3. **Exposure plus context:** add Strategy 2 only after Strategy 1 creates a
-   real cash gradient path; isolate context-only before adding weighting.
-4. **Objective ablation:** replace the current trajectory risk bonus with
-   Strategy 3 for one fixed coefficient; do not stack objectives.
-5. **Promotion gate:** promote only a result that passes fixed rolling-origin
-   folds and a final untouched holdout.
+Dates are fixed for all runs and must not be changed after candidate results
+are inspected. Dates outside the loaded panel are reported as unavailable,
+not silently shortened.
 
-## Evidence needed before assigning a 70% probability
+| Regime | Window | Intended use |
+| --- | --- | --- |
+| Bear | 2007-10-09 through 2009-03-09 | sustained financial-crisis decline |
+| Bear | 2020-02-19 through 2020-03-23 | abrupt correction |
+| Bear | 2022-01-03 through 2022-10-14 | sustained inflation/rate decline |
+| Neutral | 2011-01-03 through 2011-12-30 | mixed annual market |
+| Neutral | 2015-01-02 through 2015-12-31 | low-return/choppy market |
+| Neutral | 2018-01-02 through 2018-12-31 | volatile, low-return market |
+| Bull | 2009-03-10 through 2010-12-31 | trough recovery |
+| Bull | 2013-01-02 through 2013-12-31 | broad rising market |
+| Bull | 2017-01-03 through 2017-12-29 | broad rising market |
 
-A credible 70% claim should be earned only after all of the following:
+These are reporting and guardrail windows, not inputs to the policy. Their
+future labels must never be turned into features.
 
-- fixed, point-in-time data and no full-history checkpoint peeking;
-- rolling-origin folds covering multiple independent decline/recovery types;
-- identical seed sets and paired bootstrap or block-bootstrap comparisons;
-- an untouched final holdout;
-- explicit bull, bear, and transition-period results;
-- terminal traded value, drawdown, lower-tail return, turnover, costs, and cash
-  exposure reported together;
-- no tuning after the holdout is opened;
-- a preregistered 20% terminal-value superiority test;
-- at least 70% of blocked resamples and a clear majority of rolling folds
-  meeting the required 20% improvement without violating the bull constraint.
+## Success definition
 
-Until then, the correct forecast is the conservative range above, not a 70%
-success probability.
+The candidate passes only if all of the following hold:
+
+1. It improves the preregistered bear metric by at least 20% relative to the
+   frozen control in at least 4 of 5 paired split runs.
+2. Each bull and neutral window retains at least 90% of the control's
+   compounded return.
+3. The same cost, execution, eligibility, whole-share, and data-quality rules
+   are used for control and candidate.
+4. The result is not dependent on one seed. All configured seeds must be
+   reported; failures cannot be dropped from an aggregate.
+5. No checkpoint, epoch, threshold, or regime boundary is chosen after viewing
+   locked-holdout results.
+6. A fixed, clean-source, approved holdout run confirms the development result.
+
+If the control bear return is negative, the primary bear metric is reduction
+in loss magnitude. Maximum-drawdown improvement is the required corroborating
+metric. If the control is positive in a labeled bear window, the candidate
+must still retain profit and improve maximum drawdown; a percentage "loss
+reduction" must not be fabricated from a positive denominator.
+
+Profit remains the primary ranking objective after the guardrails pass.
+Cross-regime consistency is a secondary selection overlay, not permission to
+hide lower terminal profit:
+
+- profit overlay: highest terminal traded value among guardrail-passing
+  candidates;
+- consistency overlay: smallest normalized worst-regime return shortfall and
+  then the highest average bull/neutral/bear guardrail coverage; and
+- control overlay: frozen main-equivalent checkpoint and equal-weight
+  benchmark.
+
+## Required outputs
+
+Each run must generate, outside Git:
+
+1. one resolved `config.toml`;
+2. an input and source manifest;
+3. one checkpoint per retained epoch;
+4. `epoch-metrics.csv`, with all resolved training parameters and all
+   per-epoch training, backtest, exposure, and fixed-regime metrics;
+5. `decision-metrics.csv`, with one row per monthly decision and exposure,
+   stock count, cash weight, turnover, costs, and account value;
+6. one per-epoch backtest plot;
+7. a combined epoch plot;
+8. profit and consistency overlay plots with fixed-regime shading; and
+9. a machine-readable comparison summary for control versus candidate.
+
+The repository may commit only:
+
+- implementation and tests;
+- scenario configuration templates;
+- stable CSV/JSON schemas;
+- hash- and source-level run manifests;
+- small aggregate CSV summaries that contain no private paths; and
+- plan/report updates that contain relative references or sanitized paths.
+
+Do not commit checkpoints, HDF5 files, quote data, full generated CSVs, private
+absolute paths, credentials, or PNGs unless the maintainer explicitly changes
+the artifact policy.
+
+## Why only this scenario is planned
+
+Learnable exposure is the highest-value first intervention because it changes
+the action that receives reward credit. Adding several regime features,
+targets, and risk terms at once would make causal attribution impossible.
+
+The unselected ideas remain future scenarios only:
+
+- market context and soft gating;
+- stock-versus-cash ranking;
+- auxiliary downside targets;
+- bounded drawdown rewards;
+- capped regime sample weighting;
+- regime-conditioned architectures; and
+- true borrow/margin short accounting.
+
+Each future idea must have its own `main`-derived branch and isolated
+control/candidate comparison. In particular, a true-short branch must not
+reuse the inverse-price proxy's accounting semantics.
+
+## Required safety and governance invariants
+
+The implementation plan must preserve every current architecture invariant:
+
+- features use only prices known by the monthly decision date;
+- normalizers are fit only on the strict training slice;
+- features, labels, rewards, fills, and pseudo-price paths do not cross
+  omitted, validation, or holdout boundaries;
+- the final two complete panel years remain locked holdout;
+- exploratory full-history output is never an independent holdout test;
+- the simulator continues to use integer shares, cash remainders, and modeled
+  transaction costs;
+- unavailable fills and unaffordable shares remain explicit;
+- execution quotes and exploratory repaired marks remain distinct; and
+- active production does not depend on `purgatory/`.
+
+The detailed implementation contract is in
+[the companion plan](./2026-12-04__bear-market-downside-learning-plan.md).
