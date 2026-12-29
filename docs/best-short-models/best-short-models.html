@@ -45,7 +45,74 @@
       </table>
     </div>
     <p>Shared parameters: 21-session horizon, 1% threshold, 0.10 minimum selection probability, 11 stocks, 20% withholding, adaptive threshold enabled (increase 0.01, decrease 0.005, patience 6, minimum 0), causal convolution, walk-forward splits, equal weighting, and a $10,000,000 initial account.</p>
-    <h2>Backtest plots</h2>
+    <h2>Three-period backtests</h2>
+    <p>The completed runs were backtested over the daily full-history series for 2007-2008, 2015, and 2021-2022. Sharpe uses the sample standard deviation of daily returns; Sortino uses the root-mean-square downside deviation. Both are annualized with <code>sqrt(252)</code>, matching the project's full-history metric definition. Each period's model and benchmark curves are independently normalized to $10,000.</p>
+    <p>The recreated artifacts contain PyTorch checkpoint files with a <code>.pt</code> extension. They do not contain TorchScript <code>.ts</code> files. The checkpoint listed below is the selected target-epoch model for each run.</p>
+    <p><strong>Overall result:</strong> rank 4, run <code>39c84772e1d26a80</code>, seed 81, epoch 91 is the best model under an equal-weight aggregate of the six ratios: average Sharpe 1.550, average Sortino 1.640, and mean of all six ratios 1.595. Rank 4 has the highest average Sharpe; rank 6 has the highest average Sortino (1.649). The aggregate breaks the criterion tie by averaging the three Sharpe and three Sortino values together.</p>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Rank</th><th>Recreated run</th><th>Seed</th><th>Epoch</th><th>2007-2008<br>Sharpe / Sortino</th><th>2015<br>Sharpe / Sortino</th><th>2021-2022<br>Sharpe / Sortino</th><th>Average<br>Sharpe</th><th>Average<br>Sortino</th><th>Six-ratio<br>mean</th><th>Period plot</th></tr></thead>
+        <tbody>
+          <tr><td class="numeric">1</td><td><code>19d142eca68e6353</code></td><td class="numeric">31</td><td class="numeric">7</td><td class="numeric">1.351 / 1.421</td><td class="numeric">0.609 / 0.547</td><td class="numeric">0.716 / 0.688</td><td class="numeric">0.892</td><td class="numeric">0.885</td><td class="numeric">0.889</td><td><a href="assets/rank-01-19d142eca68e6353-period-backtest-seed-31-epoch-00007.png">PNG</a></td></tr>
+          <tr><td class="numeric">2</td><td><code>0b8dbf2b7747e745</code></td><td class="numeric">74</td><td class="numeric">3</td><td class="numeric">1.598 / 1.658</td><td class="numeric">0.110 / 0.080</td><td class="numeric">1.273 / 1.033</td><td class="numeric">0.994</td><td class="numeric">0.923</td><td class="numeric">0.959</td><td><a href="assets/rank-02-0b8dbf2b7747e745-period-backtest-seed-74-epoch-00003.png">PNG</a></td></tr>
+          <tr><td class="numeric">3</td><td><code>f6517e9fc747e30d</code></td><td class="numeric">1</td><td class="numeric">37</td><td class="numeric">1.391 / 1.592</td><td class="numeric">1.419 / 1.497</td><td class="numeric">1.149 / 1.197</td><td class="numeric">1.320</td><td class="numeric">1.428</td><td class="numeric">1.374</td><td><a href="assets/rank-03-f6517e9fc747e30d-period-backtest-seed-1-epoch-00037.png">PNG</a></td></tr>
+          <tr><td class="numeric"><strong>4</strong></td><td><strong><code>39c84772e1d26a80</code></strong></td><td class="numeric"><strong>81</strong></td><td class="numeric"><strong>91</strong></td><td class="numeric"><strong>1.445 / 1.602</strong></td><td class="numeric"><strong>2.082 / 2.154</strong></td><td class="numeric"><strong>1.123 / 1.164</strong></td><td class="numeric"><strong>1.550</strong></td><td class="numeric"><strong>1.640</strong></td><td class="numeric"><strong>1.595</strong></td><td><a href="assets/rank-04-39c84772e1d26a80-period-backtest-seed-81-epoch-00091.png">PNG</a></td></tr>
+          <tr><td class="numeric">5</td><td><code>0e5a872c49ea24fa</code></td><td class="numeric">25</td><td class="numeric">96</td><td class="numeric">1.614 / 1.806</td><td class="numeric">1.712 / 1.735</td><td class="numeric">1.095 / 0.936</td><td class="numeric">1.474</td><td class="numeric">1.492</td><td class="numeric">1.483</td><td><a href="assets/rank-05-0e5a872c49ea24fa-period-backtest-seed-25-epoch-00096.png">PNG</a></td></tr>
+          <tr><td class="numeric">6</td><td><code>0c576d81909780ec</code></td><td class="numeric">61</td><td class="numeric">88</td><td class="numeric">1.545 / 1.763</td><td class="numeric">1.868 / 1.979</td><td class="numeric">1.184 / 1.204</td><td class="numeric">1.532</td><td class="numeric">1.649</td><td class="numeric">1.591</td><td><a href="assets/rank-06-0c576d81909780ec-period-backtest-seed-61-epoch-00088.png">PNG</a></td></tr>
+          <tr><td class="numeric">7</td><td><code>9ab67162d025cd98</code></td><td class="numeric">26</td><td class="numeric">82</td><td class="numeric">1.542 / 1.741</td><td class="numeric">1.734 / 1.784</td><td class="numeric">1.339 / 1.370</td><td class="numeric">1.538</td><td class="numeric">1.632</td><td class="numeric">1.585</td><td><a href="assets/rank-07-9ab67162d025cd98-period-backtest-seed-26-epoch-00082.png">PNG</a></td></tr>
+          <tr><td class="numeric">8</td><td><code>a415f5153dad9965</code></td><td class="numeric">27</td><td class="numeric">35</td><td class="numeric">1.611 / 1.805</td><td class="numeric">1.688 / 1.759</td><td class="numeric">1.314 / 1.356</td><td class="numeric">1.538</td><td class="numeric">1.640</td><td class="numeric">1.589</td><td><a href="assets/rank-08-a415f5153dad9965-period-backtest-seed-27-epoch-00035.png">PNG</a></td></tr>
+          <tr><td class="numeric">9</td><td><code>2f8012413f23094c</code></td><td class="numeric">61</td><td class="numeric">44</td><td class="numeric">0.794 / 0.854</td><td class="numeric">1.254 / 0.982</td><td class="numeric">0.740 / 0.641</td><td class="numeric">0.929</td><td class="numeric">0.826</td><td class="numeric">0.878</td><td><a href="assets/rank-09-2f8012413f23094c-period-backtest-seed-61-epoch-00044.png">PNG</a></td></tr>
+          <tr><td class="numeric">10</td><td><code>07f9ed6d7613aa47</code></td><td class="numeric">22</td><td class="numeric">10</td><td class="numeric">1.637 / 1.822</td><td class="numeric">1.764 / 1.809</td><td class="numeric">1.232 / 1.260</td><td class="numeric">1.544</td><td class="numeric">1.631</td><td class="numeric">1.587</td><td><a href="assets/rank-10-07f9ed6d7613aa47-period-backtest-seed-22-epoch-00010.png">PNG</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Full-precision results: <a href="assets/period-backtest-metrics.json"><code>period-backtest-metrics.json</code></a>. Regeneration script: <a href="generate_period_backtests.py"><code>generate_period_backtests.py</code></a>.</p>
+    <h3>Model files and varying parameters</h3>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Rank</th><th><code>.pt</code> checkpoint location</th><th>Lookback</th><th>Train years</th><th>Validation years</th><th>Seed / epoch</th></tr></thead>
+        <tbody>
+          <tr><td class="numeric">1</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/19d142eca68e6353/checkpoints/seed-31-epoch-00007.pt</code></td><td class="numeric">252</td><td>2007-2010</td><td>2019-2023</td><td>31 / 7</td></tr>
+          <tr><td class="numeric">2</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/0b8dbf2b7747e745/checkpoints/seed-74-epoch-00003.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>74 / 3</td></tr>
+          <tr><td class="numeric">3</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/f6517e9fc747e30d/checkpoints/seed-1-epoch-00037.pt</code></td><td class="numeric">252</td><td>2007-2008</td><td>2022-2023</td><td>1 / 37</td></tr>
+          <tr><td class="numeric">4</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/39c84772e1d26a80/checkpoints/seed-81-epoch-00091.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>81 / 91</td></tr>
+          <tr><td class="numeric">5</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/0e5a872c49ea24fa/checkpoints/seed-25-epoch-00096.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>25 / 96</td></tr>
+          <tr><td class="numeric">6</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/0c576d81909780ec/checkpoints/seed-61-epoch-00088.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>61 / 88</td></tr>
+          <tr><td class="numeric">7</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/9ab67162d025cd98/checkpoints/seed-26-epoch-00082.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>26 / 82</td></tr>
+          <tr><td class="numeric">8</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/a415f5153dad9965/checkpoints/seed-27-epoch-00035.pt</code></td><td class="numeric">189</td><td>2007-2008</td><td>2022-2023</td><td>27 / 35</td></tr>
+          <tr><td class="numeric">9</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/2f8012413f23094c/checkpoints/seed-61-epoch-00044.pt</code></td><td class="numeric">252</td><td>2007-2008</td><td>2022-2023</td><td>61 / 44</td></tr>
+          <tr><td class="numeric">10</td><td><code>../pyTAAA_runs/best-short-models-recreated-20261228-183530/07f9ed6d7613aa47/checkpoints/seed-22-epoch-00010.pt</code></td><td class="numeric">252</td><td>2007-2008</td><td>2022-2023</td><td>22 / 10</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>Complete shared parameters</h3>
+    <div class="table-wrapper">
+      <table>
+        <thead><tr><th>Section</th><th>Parameters</th></tr></thead>
+        <tbody>
+          <tr><td>Data</td><td>HDF5 <code>../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5</code>; symbols <code>../pyTAAA_data/SP500/symbols/SP500_Symbols.txt</code>; key <code>SP500_Symbols</code>; retrospective backtest-price preprocessing enabled</td></tr>
+          <tr><td>Strategy</td><td><code>inverse_daily_returns</code>; horizon 21; threshold 1.0%; minimum selection probability 0.10; 11 stocks; equal weighting; maximum 5 repeated sessions/month; repeat-return tolerance <code>1e-12</code></td></tr>
+          <tr><td>Costs</td><td>Initial account $10,000,000; commission 10 bps; slippage 5 bps; impact 0 bps; whole shares only</td></tr>
+          <tr><td>Training</td><td>One seed per run; MPS; causal convolution; validation year 0; train start 2007; validation end 2023; overlap validation lookback; 20% withheld; batch 16; learning rate 0.0003; BCE probability weight 1.0; RankNet weight 0.1; L2 <code>1e-5</code>; discount 0.99; baseline update 0.01; gradient clip 5.0; deterministic; walk-forward; Sortino risk; risk-objective weight 1.0</td></tr>
+          <tr><td>Adaptive threshold</td><td>Enabled; increase 0.01; decrease 0.005; patience 6; minimum 0.0; maximum 2.0</td></tr>
+          <tr><td>Artifacts</td><td>Holdout approval false; seed and per-epoch plots enabled; score thresholds <code>[1.65, 0.5, -0.0725]</code>; minimum retained score 0.5</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h2>Three-period plot gallery</h2>
+    <div class="gallery">
+      <figure><figcaption>Rank 1: seed 31, epoch 7</figcaption><img src="assets/rank-01-19d142eca68e6353-period-backtest-seed-31-epoch-00007.png" alt="Rank 1 three-period backtest"></figure>
+      <figure><figcaption>Rank 2: seed 74, epoch 3</figcaption><img src="assets/rank-02-0b8dbf2b7747e745-period-backtest-seed-74-epoch-00003.png" alt="Rank 2 three-period backtest"></figure>
+      <figure><figcaption>Rank 3: seed 1, epoch 37</figcaption><img src="assets/rank-03-f6517e9fc747e30d-period-backtest-seed-1-epoch-00037.png" alt="Rank 3 three-period backtest"></figure>
+      <figure><figcaption>Rank 4: seed 81, epoch 91 — best overall</figcaption><img src="assets/rank-04-39c84772e1d26a80-period-backtest-seed-81-epoch-00091.png" alt="Rank 4 three-period backtest"></figure>
+      <figure><figcaption>Rank 5: seed 25, epoch 96</figcaption><img src="assets/rank-05-0e5a872c49ea24fa-period-backtest-seed-25-epoch-00096.png" alt="Rank 5 three-period backtest"></figure>
+      <figure><figcaption>Rank 6: seed 61, epoch 88</figcaption><img src="assets/rank-06-0c576d81909780ec-period-backtest-seed-61-epoch-00088.png" alt="Rank 6 three-period backtest"></figure>
+      <figure><figcaption>Rank 7: seed 26, epoch 82</figcaption><img src="assets/rank-07-9ab67162d025cd98-period-backtest-seed-26-epoch-00082.png" alt="Rank 7 three-period backtest"></figure>
+      <figure><figcaption>Rank 8: seed 27, epoch 35</figcaption><img src="assets/rank-08-a415f5153dad9965-period-backtest-seed-27-epoch-00035.png" alt="Rank 8 three-period backtest"></figure>
+      <figure><figcaption>Rank 9: seed 61, epoch 44</figcaption><img src="assets/rank-09-2f8012413f23094c-period-backtest-seed-61-epoch-00044.png" alt="Rank 9 three-period backtest"></figure>
+      <figure><figcaption>Rank 10: seed 22, epoch 10</figcaption><img src="assets/rank-10-07f9ed6d7613aa47-period-backtest-seed-22-epoch-00010.png" alt="Rank 10 three-period backtest"></figure>
+    </div>
+    <h2>Full-history backtest plots</h2>
     <div class="gallery">
       <section><h3>Rank 1: seed 31, epoch 7</h3><div class="comparison"><figure><figcaption>Original <code>e50ab376cb6115f2</code></figcaption><img src="assets/rank-01-e50ab376cb6115f2-full-history-seed-31-epoch-00007.png" alt="Rank 1 original backtest"></figure><figure><figcaption>Recreated <code>19d142eca68e6353</code> — match</figcaption><img src="assets/rank-01-19d142eca68e6353-full-history-seed-31-epoch-00007.png" alt="Rank 1 recreated backtest"></figure></div></section>
       <section><h3>Rank 2: seed 74, epoch 3</h3><div class="comparison"><figure><figcaption>Original <code>e9d88605992a3664</code></figcaption><img src="assets/rank-02-e9d88605992a3664-full-history-seed-74-epoch-00003.png" alt="Rank 2 original backtest"></figure><figure><figcaption>Recreated <code>0b8dbf2b7747e745</code> — match</figcaption><img src="assets/rank-02-0b8dbf2b7747e745-full-history-seed-74-epoch-00003.png" alt="Rank 2 recreated backtest"></figure></div></section>
