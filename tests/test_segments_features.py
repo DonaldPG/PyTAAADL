@@ -41,6 +41,53 @@ def test_omitted_session_creates_two_segments_and_resets_pseudo(
         short.adjusted_close[4, 1] / short.adjusted_close[2, 1]
     )
 
+def test_inverse_pseudo_prices_use_reciprocal_returns_and_reset_after_gaps(
+    synthetic_panel,
+) -> None:
+    prices = synthetic_panel.adjusted_close[:5, :2].copy()
+    prices[2, 1] = np.nan
+    short = replace(
+        synthetic_panel,
+        dates=synthetic_panel.dates[:5],
+        adjusted_close=prices,
+        symbols=synthetic_panel.symbols[:2],
+    )
+    raw_before = short.adjusted_close.copy()
+    pseudo = PseudoPricePanel.from_inverse_returns(short)
+
+    assert pseudo.prices[0].tolist() == [100.0, 100.0]
+    assert pseudo.prices[1, 0] == pytest.approx(
+        100.0 * short.adjusted_close[0, 0] / short.adjusted_close[1, 0]
+    )
+    assert pseudo.prices[2, 0] == pytest.approx(
+        pseudo.prices[1, 0] * short.adjusted_close[1, 0] / short.adjusted_close[2, 0]
+    )
+    assert np.isnan(pseudo.prices[2, 1])
+    assert pseudo.prices[3, 1] == 100.0
+    assert pseudo.prices[4, 1] == pytest.approx(
+        100.0 * short.adjusted_close[3, 1] / short.adjusted_close[4, 1]
+    )
+    np.testing.assert_array_equal(short.adjusted_close, raw_before)
+
+
+def test_inverse_pseudo_prices_reset_across_omitted_sessions(synthetic_panel) -> None:
+    short = replace(
+        synthetic_panel,
+        dates=synthetic_panel.dates[:5],
+        adjusted_close=synthetic_panel.adjusted_close[:5, :2].copy(),
+        symbols=synthetic_panel.symbols[:2],
+    )
+    pseudo = PseudoPricePanel.from_inverse_returns(
+        short, permitted_sessions=(True, True, False, True, True)
+    )
+
+    assert [(part.start, part.stop) for part in pseudo.segments] == [(0, 1), (3, 4)]
+    assert np.isnan(pseudo.prices[2]).all()
+    assert pseudo.prices[3].tolist() == [100.0, 100.0]
+    assert pseudo.prices[4, 0] == pytest.approx(
+        100.0 * short.adjusted_close[3, 0] / short.adjusted_close[4, 0]
+    )
+
 
 def test_contiguous_segments_reject_empty_cross_boundary_chaining() -> None:
     assert [(x.start, x.stop) for x in contiguous_segments(6, [1, 1, 0, 0, 1, 1])] == [

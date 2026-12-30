@@ -126,6 +126,52 @@ class PseudoPricePanel:
             segments=segments,
         )
 
+    @classmethod
+    def from_inverse_returns(
+        cls,
+        panel: MarketPanel,
+        permitted_sessions: Sequence[bool] | None = None,
+    ) -> PseudoPricePanel:
+        """Build a non-tradable series by compounding reciprocal raw returns."""
+        permitted = _permission_array(len(panel.dates), permitted_sessions)
+        segments = contiguous_segments(len(panel.dates), permitted)
+        pseudo = np.full(panel.adjusted_close.shape, np.nan, dtype=np.float64)
+        source = panel.adjusted_close
+        for symbol_index in range(len(panel.symbols)):
+            for segment in segments:
+                previous_raw: float | None = None
+                previous_pseudo: float | None = None
+                for session_index in range(segment.start, segment.stop + 1):
+                    raw = source[session_index, symbol_index]
+                    if not np.isfinite(raw) or raw <= 0:
+                        previous_raw = None
+                        previous_pseudo = None
+                        continue
+                    if previous_raw is None or previous_pseudo is None:
+                        value = 100.0
+                    else:
+                        inverse_factor = previous_raw / raw
+                        value = previous_pseudo * inverse_factor
+                        if not np.isfinite(value) or value <= 0:
+                            raise MarketDataError(
+                                "reciprocal daily return series is not finite and positive for "
+                                f"{panel.symbols[symbol_index]} on "
+                                f"{panel.dates[session_index]}"
+                            )
+                    pseudo[session_index, symbol_index] = value
+                    previous_raw = float(raw)
+                    previous_pseudo = float(value)
+        permitted_copy = permitted.copy()
+        permitted_copy.setflags(write=False)
+        pseudo.setflags(write=False)
+        return cls(
+            dates=panel.dates,
+            symbols=panel.symbols,
+            prices=pseudo,
+            permitted_sessions=permitted_copy,
+            segments=segments,
+        )
+
     def session_eligible(self, session_index: int) -> bool:
         return bool(self.permitted_sessions[session_index])
 
