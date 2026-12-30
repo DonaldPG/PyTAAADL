@@ -98,7 +98,7 @@ package should not acquire those imports or modify shared legacy behavior.
 
 ### 1. One strict report-only configuration flag
 
-Add `[data].preprocess_backtest_prices = true` to `rl-experiment.toml`.
+Add `[data].preprocess_backtest_prices = true` to `configs/rl-experiment.toml`.
 Add the same default to `DataConfig` and `DEFAULTS`, and strict boolean
 coercion in `config.py`, including existing `--set` support. Reject strings,
 numbers, and other non-booleans. Existing TOML files that omit it default to

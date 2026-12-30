@@ -73,7 +73,7 @@ configurations:
 - 7 used explicit `train_start_year`, `train_end_year`, `val_start_year`, and
   `val_end_year` bounds.
 
-The newer tagged configuration and `rl-experiment.toml` use explicit bounds
+The newer tagged configuration and `configs/rl-experiment.toml` use explicit bounds
 and walk-forward mode. The remaining automatic/leave-year-out paths are
 therefore candidates for removal rather than the primary supported runtime.
 

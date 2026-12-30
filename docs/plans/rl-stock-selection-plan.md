@@ -327,7 +327,7 @@ Baseline execution and reporting are software requirements. Outperformance is an
 
 ## Configuration and command contract
 
-The implementation will ship an example `rl-experiment.toml` and a parser that rejects unknown keys. The minimum schema is:
+The implementation will ship an example `configs/rl-experiment.toml` and a parser that rejects unknown keys. The minimum schema is:
 
 ```toml
 [data]
@@ -377,12 +377,12 @@ Relative paths resolve from the TOML file's directory. Unknown keys are invalid.
 Required commands:
 
 ```text
-pytaaadl-rl audit --config rl-experiment.toml
-pytaaadl-rl backtest-baseline --config rl-experiment.toml --baseline lexicographic_top_k|random_top_k|momentum_12_1|logistic_top_k|eligible_universe|no_trade
-pytaaadl-rl train --config rl-experiment.toml [--artifact-root <path>] [--resume <run-id>]
+pytaaadl-rl audit --config configs/rl-experiment.toml
+pytaaadl-rl backtest-baseline --config configs/rl-experiment.toml --baseline lexicographic_top_k|random_top_k|momentum_12_1|logistic_top_k|eligible_universe|no_trade
+pytaaadl-rl train --config configs/rl-experiment.toml [--artifact-root <path>] [--resume <run-id>]
 pytaaadl-rl evaluate --artifact-root <path> --run <run-id>
 pytaaadl-rl recommend --artifact-root <path> --run <run-id> --as-of YYYY-MM-DD --portfolio <portfolio.json>
-pytaaadl-rl sample-configs --base rl-experiment.toml --count N --output <directory>
+pytaaadl-rl sample-configs --base configs/rl-experiment.toml --count N --output <directory>
 pytaaadl-rl report --artifact-root <path> --run <run-id>
 ```
 

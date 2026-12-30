@@ -15,7 +15,7 @@ not import or depend on that archive.
 
 - `pytaaadl_rl/`: active RL model, data, training, evaluation, and CLI code.
 - `tests/`: focused RL synthetic, regression, and integration tests.
-- `rl-experiment.toml`: primary RL experiment configuration.
+- `configs/rl-experiment.toml`: primary RL experiment configuration.
 - `pyproject.toml` and `uv.lock`: active dependencies and lock file.
 - `docs/plans/` and `docs/sessions/`: RL design and implementation history.
 - `purgatory/`: archived pre-RL scripts, helpers, dependencies, and sample data.

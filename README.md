@@ -174,7 +174,7 @@ tests/           focused synthetic and regression tests
 docs/plans/      design, review, and session documentation
 logs/            local ignored logs; only .gitkeep is tracked
 purgatory/       archived pre-RL deep-learning pipeline and related inputs
-rl-experiment.toml
+configs/rl-experiment.toml
 pyproject.toml
 uv.lock
 ```
@@ -216,7 +216,7 @@ The locked project dependencies include PyTorch, pandas, PyTables, h5py, scikit-
 ### 1. Audit the input data
 
 ```bash
-uv run pytaaadl-rl audit --config rl-experiment.toml
+uv run pytaaadl-rl audit --config configs/rl-experiment.toml
 ```
 
 The audit reports:
@@ -233,7 +233,7 @@ The audit reports:
 
 ```bash
 uv run pytaaadl-rl backtest-baseline \
-  --config rl-experiment.toml \
+  --config configs/rl-experiment.toml \
   --baseline no_trade
 ```
 
@@ -256,7 +256,7 @@ Run a one-epoch integration smoke first:
 
 ```bash
 uv run pytaaadl-rl train \
-  --config rl-experiment.toml \
+  --config configs/rl-experiment.toml \
   --set training.epochs=1 \
   --set 'training.seeds=[0]'
 ```
@@ -264,18 +264,18 @@ uv run pytaaadl-rl train \
 Run the configured multi-seed experiment:
 
 ```bash
-uv run pytaaadl-rl train --config rl-experiment.toml
+uv run pytaaadl-rl train --config configs/rl-experiment.toml
 ```
 
 Training supports deterministic continuation and interrupted-run recovery:
 
 ```bash
 uv run pytaaadl-rl train \
-  --config rl-experiment.toml \
+  --config configs/rl-experiment.toml \
   --resume <run-id>
 
 uv run pytaaadl-rl train \
-  --config rl-experiment.toml \
+  --config configs/rl-experiment.toml \
   --resume <run-id> \
   --recover-lock
 ```
@@ -290,25 +290,26 @@ checkpoints.
 
 #### Recreating the ranked workbook models
 
-[recreate_best_runs.sh](recreate_best_runs.sh) runs the 17 numbered recreation
-TOMLs into `../pyTAAA_runs/train_best`. Their numbering retains the existing
-workbook rank order, excluding duplicate results as shown in
+[recreate_best_runs.sh](docs/besttrainedmodels/recreate_best_runs.sh) runs the
+numbered recreation TOMLs under
+`docs/besttrainedmodels/configs/` into `../pyTAAA_runs/train_best_<rank>`.
+Their numbering retains the available workbook rank order, excluding duplicate
+results as shown in
 [the current model table](docs/besttrainedmodels/besttrainedmodels.md).
+The workbook contains 17 entries, while this repository currently tracks 10
+recreation configurations.
 
 The comparison against `best_trained_models_score.xlsx` found that
-[configuration 08](rl-experiment-best_08.toml) and
-[configuration 11](rl-experiment-best_11.toml) stopped at epoch 2 without a
-finite calibration checkpoint. This skips CSV/report generation for the seed.
-Both configurations now train through epoch 26, the selected calibration
-epoch in their original runs (their first finite score was at epoch 25).
-Their current workbook comparison targets are **epoch 2** for rank 08 and
-**epoch 22** for rank 11, not necessarily the later automatically selected checkpoint. Numerical reproduction is
-not guaranteed even with matching settings.
+[configuration 08](docs/besttrainedmodels/configs/rl-experiment-best_08.toml)
+and the historical workbook rank 11 stopped at epoch 2 without a finite
+calibration checkpoint. This skips CSV/report generation for the seed. A
+recreation configuration for rank 11 is not currently tracked. Numerical
+reproduction is not guaranteed even with matching settings.
 
-To run only these two configurations, from the repository root:
+To rerun the available configuration for this issue from the repository root:
 
 ```bash
-for config in rl-experiment-best_08.toml rl-experiment-best_11.toml; do
+for config in docs/besttrainedmodels/configs/rl-experiment-best_08.toml; do
   uv run pytaaadl-rl train --config "$config" --set training.device=auto
 done
 ```
@@ -319,7 +320,7 @@ desired, these are new runs, not continuations: do not use `--resume` with the o
 two-epoch run IDs. Existing runs are retained in their original directories,
 and new rows are appended to `train_best/full-history-epochs.csv`. Compare the
 new run IDs at seed 46 and the target epochs above. Later epochs generate additional rows.
-Rank 02 uses fixed withholding with
+Historical rank 02 uses fixed withholding with
 `fixed_withheld_symbols_path = "docs/besttrainedmodels/fixed_withheld_symbols.txt"`
 and `withheld_stock_fraction = 0.5`.
 Rank 02's original manifest is unavailable, so its unlisted settings cannot
@@ -330,7 +331,7 @@ configuration:
 
 ```bash
 uv run pytaaadl-rl sample-configs \
-  --base rl-experiment.toml \
+  --base configs/rl-experiment.toml \
   --count 10 \
   --output ../pyTAAA_configs
 ```
@@ -780,7 +781,7 @@ name during training:
 
 ```bash
 uv run pytaaadl-rl train \
-  --config rl-experiment-Pp75.toml \
+  --config configs/rl-experiment-Pp75.toml \
   --artifact-root prove_above_p55
 ```
 
@@ -892,7 +893,7 @@ Do not shorten the required feature warmup after an omitted or missing interval.
 
 ## Configuration
 
-The root [rl-experiment.toml](rl-experiment.toml) contains the initial research defaults. Important controls include:
+[configs/rl-experiment.toml](configs/rl-experiment.toml) contains the initial research defaults. Important controls include:
 
 | Setting | Purpose |
 | --- | --- |
@@ -1003,7 +1004,7 @@ Do not combine the RL environment with the legacy dependency assumptions without
 - [Long-running RL research plan](docs/plans/long-running-rl-training-plan.md)
 - [Additional implemented plans and research proposals](docs/plans)
 - [Session summaries](docs/sessions)
-- [Configuration](rl-experiment.toml)
+- [Configuration](configs/rl-experiment.toml)
 
 ## Contributing
 

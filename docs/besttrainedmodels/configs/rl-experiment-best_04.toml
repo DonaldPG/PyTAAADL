@@ -1,7 +1,7 @@
 # Recreates table row 4: 2010-2013, seed 25, epoch 47.
 [data]
-hdf5_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
-symbols_path = "../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
+hdf5_path = "../../../../pyTAAA_data/SP500/symbols/SP500_Symbols_.hdf5"
+symbols_path = "../../../../pyTAAA_data/SP500/symbols/SP500_Symbols.txt"
 hdf5_key = "SP500_Symbols"
 preprocess_backtest_prices = true
 
@@ -55,7 +55,7 @@ adaptive_threshold_minimum = 0.0
 adaptive_threshold_maximum = 2.0
 
 [artifacts]
-root = "../pyTAAA_runs/train_best_04"
+root = "../../../../pyTAAA_runs/train_best_04"
 holdout_approved = false
 seed_backtest_plot = true
 epoch_backtest_plots = true

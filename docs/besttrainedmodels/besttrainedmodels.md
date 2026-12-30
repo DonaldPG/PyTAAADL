@@ -12,6 +12,12 @@ Each plot shows the listed recreated run, seed, and epoch. Plot account values a
 
 These full-history results are exploratory and can include locked-holdout dates; they are not independent holdout tests. They are experimental and educational, not financial advice, and do not guarantee future performance.
 
+The tracked recreation inputs are under [configs](./configs/). Run them from any
+working directory with [recreate_best_runs.sh](./recreate_best_runs.sh). The
+script resolves the repository root and passes each config's absolute path to
+the CLI, while each TOML resolves its data and artifact paths relative to its
+own location.
+
 | Rank | Datetime | Run<br>ID | JSON<br>file | Backtest<br>plot | Lookback<br>sessions | Horizon<br>sessions | Threshold<br>% | Minimum<br>selection<br>probability | Stocks | Withheld<br>stock<br>fraction | Fixed withheld<br>symbols path | Train<br>years | Validation<br>years | Adaptive<br>threshold | Increase | Decrease | Patience | Minimum | Seed | Epoch | Final<br>value | Train<br>score |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 2026-12-11_02-27 | `170bff87b465f2dd` | `full-history-seed-42-epoch-00013.json` | [full-history-seed-42-epoch-00013.png](assets/170bff87b465f2dd-full-history-seed-42-epoch-00013.png) | 252 | 21 | 1 | 0.0002 | 11 | 0.5 |  | 2010-2013 | 2019-2023 | true | 0.01 | 0.005 | 6 | 0 | 42 | 13 | 4,226,034,422 | 0.905 |

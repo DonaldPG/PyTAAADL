@@ -31,7 +31,7 @@
   candidates. Resume restarts from the latest saved high. The repeatedly
   monitored development year influences checkpoint eligibility and is not an
   independent final test.
-- The current [experiment configuration](../../rl-experiment.toml) sets
+- The current [experiment configuration](../../configs/rl-experiment.toml) sets
   adaptive increases to `0.01` and decreases to `0.005`.
 
 The training/monitoring changes were committed as `36fec33`. The earlier

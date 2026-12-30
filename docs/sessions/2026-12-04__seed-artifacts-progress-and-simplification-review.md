@@ -115,7 +115,7 @@ Results:
 ## Repository state
 
 - No generated HDF5 data, trained model files, quote data, or plots were added.
-- The local `rl-experiment-Pp75.toml` override remains uncommitted.
+- The local `configs/rl-experiment-Pp75.toml` override remains uncommitted.
 - Detailed implementation of scalar-seed removal is intentionally deferred to
   the simplification plan and should begin with a schema cutoff plus
   characterization tests rather than an ad hoc search-and-replace.

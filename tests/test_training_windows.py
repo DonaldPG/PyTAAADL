@@ -103,8 +103,8 @@ def _explicit_config(**changes):
 
 def test_walk_forward_defaults_and_attached_toml_round_trip(tmp_path: Path) -> None:
     defaults = load_config()
-    project = load_config("rl-experiment.toml")
-    attached = load_config("rl-experiment-rsp7.toml")
+    project = load_config("configs/rl-experiment.toml")
+    attached = load_config("configs/rl-experiment-rsp7.toml")
 
     assert defaults.training.split_mode == "walk-forward"
     assert defaults.training.validation_lookback_policy == "overlap"

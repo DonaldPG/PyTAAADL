@@ -85,7 +85,7 @@ Keep the existing fields for compatibility:
 validation_year = 0
 ```
 
-For the repository `rl-experiment.toml`, the explicit values are:
+For the repository `configs/rl-experiment.toml`, the explicit values are:
 
 ```toml
 train_start_year = 2004
@@ -227,7 +227,7 @@ labeling, not a hard gate.
 Files:
 
 - `pytaaadl_rl/config.py`
-- `rl-experiment.toml`
+- `configs/rl-experiment.toml`
 
 Tasks:
 

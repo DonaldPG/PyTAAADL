@@ -32,7 +32,7 @@ Date: 2026-12-02
 - `pytaaadl_rl/config.py`
 - `pytaaadl_rl/experiments.py`
 - `pytaaadl_rl/training.py`
-- `rl-experiment.toml`
+- `configs/rl-experiment.toml`
 - `tests/test_policy_training.py`
 - `tests/test_operations.py`
 - `tests/fixtures/pre_relative_score_checkpoint.pt`
@@ -92,7 +92,7 @@ No completed formal Phase-1 A/B result is available. At the time of this
 summary, the standard control configuration is actively running as:
 
 ```text
-uv run pytaaadl-rl train --config rl-experiment.toml
+uv run pytaaadl-rl train --config configs/rl-experiment.toml
 run ID: ccf74b97f8f9a102
 ```
 
@@ -122,7 +122,7 @@ User-designated pre-existing untracked files remain uncommitted and are outside
 the reward-shaping commit:
 
 - `docs/plans/2026-12-02__cross-sectional-relative-reward.md`
-- `rl-experiment-2.toml`
+- `configs/rl-experiment-2.toml`
 - `studies/`
 
 The user-requested deletion of `docs/stock-holding-price-scan.csv` was

@@ -57,7 +57,7 @@ artifact-directory behavior.
   logit(0.55) = log(0.55 / 0.45) = 0.2006706954621514
   ```
 
-- Updated `rl-experiment-Pp75.toml` to use that converted value for
+- Updated `configs/rl-experiment-Pp75.toml` to use that converted value for
   `minimum_selection_probability`.
 - Kept BCE loss and calibration BCE metrics on sigmoid probabilities.
 - Calibration, development inference, full-history inference, and the
@@ -125,7 +125,7 @@ the bottom margin was reduced to devote more of the figure to the main plot.
 - `pytaaadl_rl/environment.py`
 - `pytaaadl_rl/cli.py`
 - `pytaaadl_rl/experiments.py`
-- `rl-experiment-Pp75.toml`
+- `configs/rl-experiment-Pp75.toml`
 - `tests/test_full_history.py`
 - `tests/test_operations.py`
 - `tests/test_policy_training.py`
@@ -172,6 +172,6 @@ Results:
 - Existing untracked files unrelated to this work remain untouched:
   `docs/plans/2026-12-02__cross-sectional-relative-reward.md`,
   `docs/plans/2026-12-03__bear-market-training-strategies.md`.
-  `rl-experiment-Pp75.toml` is now part of this work because its inference
+  `configs/rl-experiment-Pp75.toml` is now part of this work because its inference
   cutoff was converted to raw-logit scale.
 - The changes remain uncommitted.

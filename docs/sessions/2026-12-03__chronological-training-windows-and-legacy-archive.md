@@ -106,7 +106,7 @@ Primary implementation files:
 - `pytaaadl_rl/experiments.py`
 - `pytaaadl_rl/evaluation.py`
 - `pytaaadl_rl/full_history.py`
-- `rl-experiment.toml`
+- `configs/rl-experiment.toml`
 - `tests/test_training_windows.py`
 - `tests/test_full_history.py`
 - `tests/test_operations.py`
@@ -163,6 +163,6 @@ Results:
 - The ignored local legacy archive is not durable through a fresh clone;
   retain it separately if historical execution is required.
 - The three untracked alternate experiment configurations
-  `rl-experiment-2.toml`, `rl-experiment-rs.toml`, and
-  `rl-experiment-rsp7.toml` remain outside the implementation summary and were
+  `configs/rl-experiment-2.toml`, `configs/rl-experiment-rs.toml`, and
+  `configs/rl-experiment-rsp7.toml` remain outside the implementation summary and were
   not treated as validated defaults.
