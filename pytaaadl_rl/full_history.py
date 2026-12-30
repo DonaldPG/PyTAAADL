@@ -1221,34 +1221,17 @@ def _simulate_full_history(
             decision_date = panel.dates[decision_index]
             fill_date = panel.dates[index]
             if len(eligible) >= 15:
-                executable_traded = tuple(
-                    symbol
-                    for symbol in eligible
-                    if np.isfinite(raw_prices.get(symbol, float("nan")))
-                    and raw_prices[symbol] > 0
-                )
                 decision = inputs.decision(decision_index, eligible)
-                mark_prices = prices.resolve(
-                    index, traded.shares,
-                    portfolio="traded", purpose="mark",
+                selection = _predict_selection(
+                    trainer,
+                    panel,
+                    config,
+                    decision_date,
+                    fill_date,
+                    eligible,
+                    portfolio_state=traded, prior_turnover=prior_turnover,
+                    prepared_decision=decision, universe_size=len(panel.symbols),
                 )
-                state_at_fill = replace(traded, account_value=mark_to_market(traded, mark_prices))
-                if len(executable_traded) >= 15:
-                    selection = _predict_selection(
-                        trainer,
-                        panel,
-                        config,
-                        decision_date,
-                        fill_date,
-                        executable_traded,
-                        portfolio_state=state_at_fill, prior_turnover=prior_turnover,
-                        prepared_decision=decision, universe_size=len(panel.symbols),
-                    )
-                else:
-                    selection = no_trade(
-                        (), config.strategy.number_stocks,
-                        decision_date=decision_date, fill_date=fill_date,
-                    )
             else:
                 selection = no_trade(
                     (), config.strategy.number_stocks,

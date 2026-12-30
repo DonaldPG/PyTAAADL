@@ -325,6 +325,8 @@ def run_monthly_backtest(
 
     ``active_prices`` is normally a :class:`PseudoPricePanel` price matrix for
     development runs; omitting it uses the original adjusted closes.
+    Stateful selectors receive the stored prior state; the upcoming fill quote
+    is used only after selection for execution.
     """
     if not isfinite(initial_account_value) or initial_account_value <= 0:
         raise ValueError("initial_account_value must be finite and positive")
@@ -373,15 +375,11 @@ def run_monthly_backtest(
                 panel.dates[decision_index], panel.dates[fill_index], eligible
             )
         else:
-            state_at_fill = replace(
-                state,
-                account_value=mark_to_market(state, prices),
-            )
             selection = stateful_selection_function(
                 panel.dates[decision_index],
                 panel.dates[fill_index],
                 eligible,
-                state_at_fill,
+                state,
                 prior_turnover,
             )
         invalid_selection = sorted(set(selection.ordered_symbols) - set(eligible))

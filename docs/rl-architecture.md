@@ -179,6 +179,9 @@ Relevant TOML controls for these diagrams:
 
 - Features may use only information known by the monthly decision date.
   Normalizers are fitted only on the strict training slice and reused unchanged.
+- Stateful evaluation context uses the stored prior post-fill account state;
+  next-fill marks and quote availability cannot change decision inputs or
+  eligibility. Raw fill quotes are checked only during execution.
 - Do not let features, labels, rewards, fills, or pseudo-price transitions cross
   omitted, validation, or locked-holdout boundaries.
 - The final two complete panel years are locked holdout data. Holdout evaluation

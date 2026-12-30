@@ -372,37 +372,45 @@ def test_environment_baseline_callback_uses_hard_history_eligibility(
     assert not observed or "AAPL" not in observed[0]
 
 
-def test_stateful_selection_receives_fill_marked_account_value(
+def test_stateful_selection_receives_prior_known_account_state(
     synthetic_panel,
 ) -> None:
     from pytaaadl_rl.environment import (
         PortfolioState,
         run_monthly_backtest,
     )
-    from pytaaadl_rl.baselines import no_trade
+    from pytaaadl_rl.selection import ProbabilityPrediction, select_probabilities
 
-    seen: list[tuple[float, float]] = []
-    first = True
+    seen: list[PortfolioState] = []
 
     def stateful(decision_date, fill_date, eligible, state, turnover):
-        if not seen:
-            seen.append((state.account_value, state.cash))
-        elif len(seen) == 1 and decision_date > synthetic_panel.dates[270]:
-            seen.append((state.account_value, state.cash))
-        return no_trade(
-            eligible, 1, decision_date=decision_date, fill_date=fill_date
+        seen.append(state)
+        prediction = ProbabilityPrediction(
+            {symbol: 0.9 for symbol in eligible}, model_version="fixture"
+        )
+        return select_probabilities(
+            prediction,
+            eligible,
+            number_stocks=1,
+            decision_date=decision_date,
+            fill_date=fill_date,
         )
 
-    run_monthly_backtest(
+    results = run_monthly_backtest(
         synthetic_panel,
         lambda *_: (_ for _ in ()).throw(AssertionError("legacy callback used")),
         number_stocks=1,
         lookback_sessions=2,
-        initial_account_value=123.0,
+        initial_account_value=100_000.0,
+        maximum_repeated_sessions_per_month=1000,
         stateful_selection_function=stateful,
     )
-    assert seen
-    assert all(account_value >= cash for account_value, cash in seen)
+    assert len(results) >= 2
+    assert len(seen) == len(results)
+    assert seen[0] == PortfolioState(100_000.0, {}, 100_000.0)
+    invested = next(i for i, result in enumerate(results) if result.state.shares)
+    assert invested + 1 < len(seen)
+    assert seen[invested + 1] == results[invested].state
 
 
 def test_momentum_observes_common_eligible_tuple(synthetic_panel) -> None:

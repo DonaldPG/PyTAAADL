@@ -1422,6 +1422,7 @@ def test_both_portfolios_use_month_end_quote_then_liquidate_without_hdf_writes(
     assert fills[1].fills["S00"] == 110.0
     assert "S00" not in fills[1].state.shares
     assert "S00" in seen[0][1] and "S00" not in seen[1][1]
+    assert seen[1][2] == fills[0].state.account_value
     assert report["months"][1]["bh_holdings"] == 16
     month_end = report["dates"].index("2024-01-31")
     state = fills[0].state
@@ -1458,9 +1459,11 @@ def test_both_portfolios_use_month_end_quote_then_liquidate_without_hdf_writes(
 
 
 @pytest.mark.parametrize("column", [0, 16])
-def test_repaired_fill_never_authorizes_new_traded_or_bh_purchase(
+def test_fill_quote_does_not_filter_traded_eligibility_or_authorize_bh_purchase(
     tmp_path, liquidation_panel, monkeypatch, column,
 ):
+    from pytaaadl_rl.baselines import no_trade
+
     prices = liquidation_panel.adjusted_close.copy()
     prices[255, column] = np.nan
     panel = replace(liquidation_panel, adjusted_close=prices)
@@ -1471,7 +1474,9 @@ def test_repaired_fill_never_authorizes_new_traded_or_bh_purchase(
 
     def select(_trainer, _panel, _config, decision_date, fill_date, eligible, **kwargs):
         traded_targets.append(tuple(eligible))
-        return lexicographic_top_k(eligible, 2, decision_date=decision_date, fill_date=fill_date)
+        return no_trade(
+            eligible, 2, decision_date=decision_date, fill_date=fill_date
+        )
 
     monkeypatch.setattr(full_history, "_predict_selection", select)
     if column == 16:
@@ -1489,7 +1494,8 @@ def test_repaired_fill_never_authorizes_new_traded_or_bh_purchase(
     assert report["status"] == "completed"
     symbol = f"S{column:02d}"
     assert traded_targets
-    assert all(symbol not in target for target in traded_targets)
+    assert symbol in traded_targets[0]
+    assert all(symbol not in target for target in traded_targets[1:])
     if column == 16:
         assert bh_targets
         assert all(symbol not in target for target in bh_targets)
