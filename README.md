@@ -361,6 +361,22 @@ inspecting a result. Each run emits:
 - exposure/cash overlays; and
 - traded/BH Sharpe and Sortino columns for 2007-2008, 2015, and 2021-2022.
 
+Run all five paired development splits sequentially from the repository root:
+
+```bash
+./scripts/run-learnable-exposure-splits.sh
+```
+
+To rerun selected split IDs only, pass them explicitly:
+
+```bash
+./scripts/run-learnable-exposure-splits.sh 02 03 04 05
+```
+
+The script streams the normal training progress, saves logs under `logs/`,
+captures each control/candidate run ID, and writes a comparison under
+`../pyTAAA_runs/learnable-exposure-comparison/split-<id>/`.
+
 After paired control and candidate runs complete, compare their external run
 directories:
 
@@ -375,6 +391,31 @@ The comparison writes `paired-comparison.csv` and
 `paired-comparison.json`. It is not a locked-holdout result unless the paired
 run was separately approved, frozen, and clean-source evaluated with
 `holdout_approved = true`.
+
+To discover completed control/candidate runs, compare every uniquely paired
+split, and avoid reusing a comparison CSV with a different regime schema:
+
+```bash
+./scripts/compare-learnable-exposure-splits.sh
+```
+
+Each split writes beneath its own
+`../pyTAAA_runs/learnable-exposure-comparison/split-<id>/` directory. A split
+without exactly one completed matching control/candidate pair is reported and
+skipped.
+
+Create three-way plots and statistics for the selected checkpoint in each
+available split:
+
+```bash
+uv run python scripts/plot-learnable-exposure-impact.py
+```
+
+Each plot overlays the eligible-basket buy-and-hold baseline, fixed-exposure
+control, and learned partial-cash candidate. It also shows drawdown and
+candidate stock exposure. The script writes per-split full-history statistics
+and `candidate-vs-control-impact.csv` under
+`../pyTAAA_runs/learnable-exposure-comparison/impact-analysis/`.
 
 Training supports deterministic continuation and interrupted-run recovery:
 

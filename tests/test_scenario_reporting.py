@@ -4,7 +4,9 @@ import csv
 from dataclasses import replace
 from datetime import date
 import json
+import os
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 
 import numpy as np
@@ -164,8 +166,12 @@ def test_regime_csv_and_plots_are_generated(
         run_dir, "run-id", 3, report, checkpoint, config, manifest
     )
     write_scenario_decision_csv(run_dir, "run-id", 3, report, config)
-    write_scenario_epoch_plot(run_dir, report, config)
-    write_scenario_overlays(run_dir, {4: report}, config, 3)
+    previous_umask = os.umask(0o077)
+    try:
+        write_scenario_epoch_plot(run_dir, report, config)
+        write_scenario_overlays(run_dir, {4: report}, config, 3)
+    finally:
+        os.umask(previous_umask)
 
     with (run_dir / "epoch-metrics.csv").open(newline="", encoding="utf-8") as stream:
         row = next(csv.DictReader(stream))
@@ -180,6 +186,16 @@ def test_regime_csv_and_plots_are_generated(
     assert [item["regime"] for item in decisions] == ["bear", "bull"]
     assert (run_dir / "plots/scenario/seed-3-epoch-00004.png").is_file()
     assert (run_dir / "plots/scenario-overlays/seed-3-profit-overlay.png").is_file()
+    assert (
+        stat.S_IMODE(
+            (run_dir / "plots/scenario/seed-3-epoch-00004.png").stat().st_mode
+        )
+        == 0o644
+    )
+    assert (
+        stat.S_IMODE((run_dir / "plots").stat().st_mode)
+        == 0o755
+    )
     assert (
         run_dir
         / "plots/scenario-overlays/seed-3-consistency-overlay.png"

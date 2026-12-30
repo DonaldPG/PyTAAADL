@@ -31,6 +31,17 @@ def local_timestamp() -> str:
     return datetime.now().astimezone().strftime(LOCAL_TIMESTAMP_FORMAT)
 
 
+def make_output_directory(path: str | Path) -> Path:
+    destination = Path(path)
+    destination.mkdir(parents=True, exist_ok=True)
+    destination.chmod(0o755)
+    return destination
+
+
+def make_output_file_readable(path: str | Path) -> None:
+    Path(path).chmod(0o644)
+
+
 def canonical_json(value: Any) -> bytes:
     return json.dumps(
         value,
@@ -261,7 +272,7 @@ def new_run(
     identity = canonical_run_identity(config, input_hashes, repository=repository)
     run_id = str(identity["run_id"])
     root = config.artifacts.root
-    root.mkdir(parents=True, exist_ok=True)
+    make_output_directory(root)
     if resume is not None:
         if resume != run_id:
             raise ArtifactError("resume run ID is incompatible with the resolved config")
@@ -269,10 +280,11 @@ def new_run(
         manifest = load_manifest(run_dir)
         if manifest.software_status != "running":
             raise ArtifactError("resume requires a run with software_status=running")
+        make_output_directory(run_dir)
         return run_dir, manifest
     run_dir = root / run_id
     try:
-        run_dir.mkdir()
+        make_output_directory(run_dir)
     except FileExistsError:
         if recover_failed:
             existing = load_manifest(run_dir)
@@ -288,7 +300,7 @@ def new_run(
                         nested.unlink()
                     child.rmdir()
             run_dir.rmdir()
-            run_dir.mkdir()
+            make_output_directory(run_dir)
         elif recover_lock and (run_dir / ".lock.json").exists():
             stale = json.loads((run_dir / ".lock.json").read_text(encoding="utf-8"))
             if _process_alive(int(stale["pid"])):
@@ -312,7 +324,7 @@ def new_run(
         environment=environment_metadata(),
     )
     for directory in ("checkpoints", "metrics"):
-        (run_dir / directory).mkdir(exist_ok=True)
+        make_output_directory(run_dir / directory)
     (run_dir / "events.jsonl").touch()
     save_manifest(run_dir, manifest)
     return run_dir, manifest

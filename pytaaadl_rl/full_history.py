@@ -13,7 +13,12 @@ from typing import Any, Mapping, Sequence, TypedDict
 
 import numpy as np
 
-from .artifacts import atomic_write_bytes, atomic_write_json, local_timestamp
+from .artifacts import (
+    atomic_write_bytes,
+    atomic_write_json,
+    local_timestamp,
+    make_output_file_readable,
+)
 from .baselines import no_trade
 from .config import ExperimentConfig
 from .data import MarketDataError, MarketPanel
@@ -905,6 +910,7 @@ def _plot(
     fig.savefig(path, dpi=150, bbox_inches=Bbox.from_extents(
         0, 0, fig.get_figwidth(), fig.get_figheight(),
     ))
+    make_output_file_readable(path)
 
 
 def combine_full_history_reports(

@@ -16,7 +16,12 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .artifacts import atomic_write_bytes, local_timestamp
+from .artifacts import (
+    atomic_write_bytes,
+    local_timestamp,
+    make_output_directory,
+    make_output_file_readable,
+)
 from .config import ExperimentConfig, config_dict
 from .data import MarketDataError
 from .full_history import HISTORICAL_PERIODS, calendar_period_metrics
@@ -467,9 +472,11 @@ def write_scenario_decision_csv(
 
 
 def _save_figure(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_output_directory(path.parent)
+    make_output_directory(path.parent.parent)
     plt.tight_layout()
     plt.savefig(path, dpi=120)
+    make_output_file_readable(path)
     plt.close()
 
 
