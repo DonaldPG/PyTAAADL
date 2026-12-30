@@ -1872,6 +1872,7 @@ def load_trainer_checkpoint(
     manifest: RunManifest,
     *,
     seed: int | None = None,
+    epoch: int | None = None,
 ) -> tuple[ReinforceTrainer, dict[str, Any]]:
     from .config import config_from_dict
 
@@ -1918,11 +1919,21 @@ def load_trainer_checkpoint(
     ]
     if not primary_records:
         raise ArtifactError(f"run has no checkpoint for seed {selected_seed}")
-    selected_records = [item for item in primary_records if item.get("selected")]
-    checkpoint_record = max(
-        selected_records or primary_records,
-        key=lambda item: int(item["epoch"]),
-    )
+    if epoch is None:
+        selected_records = [item for item in primary_records if item.get("selected")]
+        checkpoint_record = max(
+            selected_records or primary_records,
+            key=lambda item: int(item["epoch"]),
+        )
+    else:
+        epoch_records = [
+            item for item in primary_records if int(item.get("epoch", -1)) == epoch
+        ]
+        if len(epoch_records) != 1:
+            raise ArtifactError(
+                f"run has no unique checkpoint for seed {selected_seed} epoch {epoch}"
+            )
+        checkpoint_record = epoch_records[0]
     checkpoint_path = Path(run_dir) / str(checkpoint_record["path"])
     if file_sha256(checkpoint_path) != checkpoint_record["sha256"]:
         raise ArtifactError("checkpoint hash mismatch")

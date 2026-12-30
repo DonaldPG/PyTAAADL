@@ -265,9 +265,17 @@ def build_monthly_decision(
     maximum_repeated_sessions_per_month: int = 5,
     repeat_return_atol: float = 1e-12,
     eligible_symbols: Sequence[str] | None = None,
+    feature_prices: np.ndarray | None = None,
 ) -> MonthlyDecision:
     if decision_index + 1 >= len(panel.dates):
         raise MarketDataError("decision has no next-session fill")
+    prices = panel.adjusted_close if feature_prices is None else np.asarray(
+        feature_prices, dtype=np.float64
+    )
+    if prices.shape != panel.shape:
+        raise MarketDataError("feature_prices must have the same shape as the market panel")
+    if np.any(np.isinf(prices)) or np.any(np.isfinite(prices) & (prices <= 0)):
+        raise MarketDataError("feature_prices must be positive or missing")
     permitted = _permission_array(len(panel.dates), permitted_sessions)
     if not permitted[decision_index : decision_index + 2].all():
         raise MarketDataError("decision and fill must be in the same permitted segment")
@@ -296,7 +304,7 @@ def build_monthly_decision(
     earliest = decision_index - ((lookback_sessions - 1) + 252)
     column_by_symbol = {symbol: index for index, symbol in enumerate(panel.symbols)}
     for row, symbol in enumerate(eligible):
-        history = panel.adjusted_close[:, column_by_symbol[symbol]]
+        history = prices[:, column_by_symbol[symbol]]
         if not np.all(np.isfinite(history[earliest : decision_index + 1])) or np.any(
             history[earliest : decision_index + 1] <= 0
         ):

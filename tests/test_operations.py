@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from pytaaadl_rl.artifacts import (
+    ArtifactError,
     RunManifest,
     append_event,
     file_sha256,
@@ -71,6 +72,22 @@ def test_config_rejects_unknown_keys_and_resolves_relative_paths(tmp_path) -> No
         load_config(source)
     source.write_text("[costs]\nfractional_shares = true\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="must be false"):
+        load_config(source)
+
+
+def test_price_mode_config_round_trips_and_rejects_unknown_modes(tmp_path) -> None:
+    config = _config(tmp_path)
+    assert config.strategy.price_mode == "raw"
+    source = tmp_path / "inverse.toml"
+    source.write_text('[strategy]\nprice_mode = "inverse_daily_returns"\n')
+    inverse = load_config(source)
+    assert inverse.strategy.price_mode == "inverse_daily_returns"
+    assert config_from_dict(config_dict(inverse)).strategy.price_mode == (
+        "inverse_daily_returns"
+    )
+
+    source.write_text('[strategy]\nprice_mode = "short"\n')
+    with pytest.raises(ConfigError, match="price_mode must be"):
         load_config(source)
 
 
@@ -1340,6 +1357,7 @@ def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:
         TrainingConfig(seed=0, device="cpu"),
     )
     first_payload = first.checkpoint()
+    first_payload["epoch"] = 1
     first_payload["config_hash"] = sha256(
         json.dumps(config_dict(config), sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -1363,6 +1381,7 @@ def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:
             parameter.add_(1.0)
     latest_path = run_dir / "checkpoints" / "seed-0-epoch-00002.pt"
     latest_payload = first.checkpoint()
+    latest_payload["epoch"] = 2
     latest_payload["config_hash"] = first_payload["config_hash"]
     torch.save(latest_payload, latest_path)
     manifest.checkpoints.append(
@@ -1382,6 +1401,17 @@ def test_checkpoint_loader_prefers_selected_seed_checkpoint(tmp_path) -> None:
         next(loaded.model.parameters()).cpu(),
         first_parameter,
     )
+
+    loaded_epoch_two, payload_epoch_two = load_trainer_checkpoint(
+        run_dir, manifest, epoch=2
+    )
+    assert payload_epoch_two["epoch"] == 2
+    torch.testing.assert_close(
+        next(loaded_epoch_two.model.parameters()).cpu(),
+        first_parameter + 1.0,
+    )
+    with pytest.raises(ArtifactError, match="no unique checkpoint.*epoch 3"):
+        load_trainer_checkpoint(run_dir, manifest, epoch=3)
 
 
 def test_legacy_manifest_and_checkpoint_load_for_inference(tmp_path) -> None:

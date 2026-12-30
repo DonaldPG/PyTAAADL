@@ -8,10 +8,12 @@ import pytest
 from pytaaadl_rl.features import (
     build_monthly_decision,
     contiguous_history_eligible,
+    eligibility_at_decision,
     monthly_decision_indexes,
     threshold_labels,
 )
 from pytaaadl_rl.splits import PseudoPricePanel, contiguous_segments
+from pytaaadl_rl.data import MarketDataError
 
 
 def test_omitted_session_creates_two_segments_and_resets_pseudo(
@@ -40,6 +42,7 @@ def test_omitted_session_creates_two_segments_and_resets_pseudo(
     assert pseudo.prices[4, 1] != pseudo.prices[1, 1] * (
         short.adjusted_close[4, 1] / short.adjusted_close[2, 1]
     )
+
 
 def test_inverse_pseudo_prices_use_reciprocal_returns_and_reset_after_gaps(
     synthetic_panel,
@@ -87,6 +90,58 @@ def test_inverse_pseudo_prices_reset_across_omitted_sessions(synthetic_panel) ->
     assert pseudo.prices[4, 0] == pytest.approx(
         100.0 * short.adjusted_close[3, 0] / short.adjusted_close[4, 0]
     )
+
+
+def test_monthly_features_can_use_inverse_prices_with_raw_eligibility(
+    synthetic_panel,
+) -> None:
+    decision_index, _ = monthly_decision_indexes(synthetic_panel)[-2]
+    eligible = eligibility_at_decision(synthetic_panel, decision_index, 2)
+    inverse_prices = PseudoPricePanel.from_inverse_returns(synthetic_panel).prices
+
+    raw_decision = build_monthly_decision(
+        synthetic_panel,
+        decision_index,
+        2,
+        eligible_symbols=eligible,
+    )
+    inverse_decision = build_monthly_decision(
+        synthetic_panel,
+        decision_index,
+        2,
+        eligible_symbols=eligible,
+        feature_prices=inverse_prices,
+    )
+
+    assert inverse_decision.eligible_symbols == raw_decision.eligible_symbols
+    assert raw_decision.eligible_symbols
+    symbol = raw_decision.eligible_symbols[0]
+    row = raw_decision.eligible_symbols.index(symbol)
+    column = synthetic_panel.symbols.index(symbol)
+    raw_return = (
+        synthetic_panel.adjusted_close[decision_index, column]
+        / synthetic_panel.adjusted_close[decision_index - 1, column]
+        - 1.0
+    )
+    inverse_return = (
+        inverse_prices[decision_index, column]
+        / inverse_prices[decision_index - 1, column]
+        - 1.0
+    )
+    assert raw_decision.feature_tensor[row, -1, 0] == pytest.approx(raw_return)
+    assert inverse_decision.feature_tensor[row, -1, 0] == pytest.approx(
+        inverse_return
+    )
+    assert inverse_return == pytest.approx(1.0 / (1.0 + raw_return) - 1.0)
+
+    with pytest.raises(MarketDataError, match="feature_prices"):
+        build_monthly_decision(
+            synthetic_panel,
+            decision_index,
+            2,
+            eligible_symbols=eligible,
+            feature_prices=np.empty((1, 1)),
+        )
 
 
 def test_contiguous_segments_reject_empty_cross_boundary_chaining() -> None:
