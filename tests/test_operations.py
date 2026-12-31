@@ -264,6 +264,8 @@ def test_cli_help_lists_operational_commands() -> None:
     assert "evaluate" in help_text
     assert "recommend" in help_text
     assert "report" in help_text
+    assert "exposure-feasibility" in help_text
+    assert "exposure-sweep" in help_text
     assert "sample-configs" in help_text
 
 

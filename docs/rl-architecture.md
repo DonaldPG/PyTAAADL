@@ -211,10 +211,71 @@ Implemented:
   bonus;
 - adaptive threshold labels and risk-aware checkpoint ranking; and
 - chronological validation windows, withheld stocks, and a locked holdout.
+- a separate retrospective `exposure-feasibility` experiment that pairs exact
+  frozen long/inverse checkpoint scores, fits a cumulative-logit exposure
+  controller on preregistered historical splits, and reports comparison
+  metrics through 2023. It also creates a main-style full-history report for
+  every retained long-model checkpoint, with a dynamic-exposure curve refit
+  from that epoch's scores and the frozen inverse checkpoint using fit data
+  through 2018. Pruned or missing checkpoint epochs are listed rather than
+  reconstructed. These full-history curves are exploratory and may include
+  locked holdout dates; they are not holdout evaluations. The frozen stock
+  checkpoints were selected using later development dates, so the results are
+  retrospective rather than independent out-of-sample evidence.
+- `exposure-sweep` validates selected long and inverse run/seed/epoch entries
+  from CSV catalogs before running their Cartesian product. Each pair gets its
+  own output directory and full-history plot/data filenames containing both
+  checkpoint filenames. The controller is fit using development outcomes
+  through 2018 and applied across the full history for exploration; holdout
+  dates in these plots are not holdout evaluations. Catalog CSVs have exactly
+  these columns: `run_id,seed,epoch`.
+- Exposure plots overlay the fraction of unfilled post-fill stock slots in
+  blue on the clipped-logit histogram (0 = no cash slots, 1 = all cash slots).
+  The lower subplot spans [-0.015, 1.015] so endpoint curves remain visible;
+  major/minor grid spacing remains 0.1/0.05.
+  This includes slots left empty by the controller, selection threshold, or
+  execution/affordability limits, but not dollar cash remainders in occupied
+  slots. Values change on fill dates, not decision dates. The table's Traded
+  cells show black original / blue dynamic Sharpe, annual return, and average
+  drawdown using identical trailing-session windows and formatting; BH cells
+  remain unchanged.
+- `exposure-replot --output-root <sweep> --long-root <long models>
+  --inverse-root <inverse models>` refreshes completed pair plots in place.
+  For older reports without slot histories, it reconstructs full-history
+  decisions and checks the dynamic values against the saved curve before
+  updating plots. It persists daily cash-slot fractions in report JSON and
+  full-history monthly decisions in adjacent CSVs for future rerendering.
+  Experiment provenance is retained; rendering provenance is recorded
+  separately in pair and sweep manifests.
+
+### Dual-score scaling
+
+The long and inverse models are independently trained; their raw logits do not
+share a calibrated absolute scale. Inference selection clips each raw logit
+to [0, 1] and applies the configured strict selection threshold. The paired
+controller uses the unclipped logits: on each decision date, over the same
+eligible symbols, it separately subtracts each model's cross-sectional mean
+and divides by its cross-sectional standard deviation. Constant-score vectors
+become zeros. These z-scores have comparable relative scales, not comparable
+probabilities of profit. Aggregates include quantiles, paired differences,
+the fraction where inverse z-score exceeds long z-score, selected-stock
+statistics, and both original raw medians.
+
+The controller further normalizes these aggregate features using means and
+standard deviations from its fit slice only, reused unchanged afterward.
+It predicts one of 12 held-slot counts (0 through 11) from fit-only
+return/drawdown percentile targets, using balanced cumulative-logit classifiers.
+There is no explicit offset favoring long exposure and no monotonic rule saying
+that a lower inverse raw logit must yield fewer cash slots. Shifting every
+inverse logit down by a constant leaves its cross-sectional z-scores unchanged;
+it can still affect raw-median and threshold/selection features. Such a shift
+is a policy change, not a plot change, and must be assessed on development
+data rather than tuned to exploratory holdout-inclusive plots.
 
 Not implemented:
 
-- a separately learnable cash or partial-exposure action;
+- a separately learnable cash or partial-exposure action in the active trained
+  stock-selection policy;
 - market-wide trend, breadth, volatility, drawdown, or regime context for an
   exposure decision;
 - stock-versus-cash targets, bounded-drawdown reward penalties, or attention

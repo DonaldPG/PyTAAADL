@@ -17,6 +17,7 @@ from pytaaadl_rl.data import MarketDataError, MarketPanel
 from pytaaadl_rl.environment import AccountingError
 from pytaaadl_rl.features import build_monthly_decision
 from pytaaadl_rl.policy import StockSelectionPolicy
+from pytaaadl_rl.splits import PseudoPricePanel
 from pytaaadl_rl.training import ReinforceTrainer, TrainingConfig
 
 
@@ -91,6 +92,174 @@ def test_plot_normalizes_both_histories_without_changing_results(tmp_path, monke
     assert any("Retrospective repaired marks (memory only)" in label for label in labels)
     assert traded == pytest.approx([250_000, 300_000])
     assert bh == pytest.approx([250_000, 125_000])
+
+
+def test_plot_adds_full_date_dynamic_exposure_to_main_axis(tmp_path, monkeypatch):
+    from matplotlib.axes import Axes
+
+    original_plot = Axes.plot
+    dynamic_lines = []
+
+    def capture_plot(ax, *args, **kwargs):
+        if kwargs.get("label", "").startswith("Dynamic exposure"):
+            dynamic_lines.append((np.asarray(args[0]), np.asarray(args[1])))
+        return original_plot(ax, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "plot", capture_plot)
+    dates = [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)]
+    full_history._plot(
+        tmp_path / "plot.png",
+        dates,
+        np.asarray([100_000.0, 110_000.0, 120_000.0]),
+        np.asarray([100_000.0, 105_000.0, 110_000.0]),
+        load_config(),
+        "fixture",
+        85,
+        72,
+        50.0,
+        dynamic_exposure_values=[100_000.0, None, 90_000.0],
+        dynamic_exposure_label=(
+            "Dynamic exposure (fit 2002-2018; exploratory full history)"
+        ),
+    )
+
+    assert len(dynamic_lines) == 1
+    plotted_dates, plotted_values = dynamic_lines[0]
+    np.testing.assert_array_equal(
+        plotted_dates, np.asarray(dates, dtype="datetime64[D]")
+    )
+    assert plotted_values[[0, 2]] == pytest.approx([10_000.0, 9_000.0])
+    assert np.isnan(plotted_values[1])
+
+
+def test_full_history_report_aligns_dynamic_exposure_dates(tmp_path, monkeypatch):
+    panel = MarketPanel(
+        dates=(date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3)),
+        symbols=("AAA",),
+        adjusted_close=np.asarray([[10.0], [11.0], [12.0]]),
+        source_path=tmp_path / "synthetic",
+        data_hash="synthetic",
+    )
+    monkeypatch.setattr(
+        full_history,
+        "_simulate_full_history",
+        lambda *args, **kwargs: pytest.fail(
+            "precomputed report should not rerun the traded backtest"
+        ),
+    )
+
+    report = full_history.report_full_history(
+        panel,
+        load_config(),
+        None,
+        tmp_path,
+        "fixture",
+        85,
+        72,
+        render_plot=False,
+        precomputed_result={
+            "status": "completed",
+            "seed": 85,
+            "selected_epoch": 72,
+            "train_score": 0.5,
+            "beat_bh_percent": 50.0,
+            "beat_BH_pct": 50.0,
+            "months": [],
+            "dates": ["2020-01-01", "2020-01-02", "2020-01-03"],
+            "traded_values": [100_000.0, 110_000.0, 120_000.0],
+            "bh_values": [100_000.0, 105_000.0, 110_000.0],
+            "traded": {"final_value": 120_000.0},
+            "bh": {"final_value": 110_000.0},
+        },
+        dynamic_exposure_values={
+            date(2020, 1, 1): 100_000.0,
+            date(2020, 1, 3): 90_000.0,
+        },
+        dynamic_exposure_fit_end_year=2018,
+        dynamic_cash_slot_fractions={
+            date(2020, 1, 1): 1.0,
+            date(2020, 1, 3): 3 / 11,
+        },
+    )
+
+    saved = json.loads((tmp_path / report["data"]).read_text())
+    assert saved["dynamic_exposure_values"] == [100_000.0, None, 90_000.0]
+    assert saved["dynamic_exposure_fit_end_year"] == 2018
+    assert saved["dynamic_exposure_exploratory_full_history"] is True
+    assert saved["dynamic_cash_slot_fractions"] == [1.0, None, 3 / 11]
+
+
+def test_plot_overlays_cash_slots_and_blue_dynamic_statistics(tmp_path, monkeypatch):
+    from matplotlib.figure import Figure
+    from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea
+
+    figures = []
+    original_savefig = Figure.savefig
+
+    def capture_savefig(figure, *args, **kwargs):
+        figures.append(figure)
+        return original_savefig(figure, *args, **kwargs)
+
+    monkeypatch.setattr(Figure, "savefig", capture_savefig)
+    dates = [value.date() for value in pd.bdate_range("2000-01-03", periods=21 * 252)]
+    index = np.arange(len(dates))
+    traded = 100_000 * np.exp(0.0004 * index + 0.02 * np.sin(index / 10))
+    dynamic = 100_000 * np.exp(0.0002 * index + 0.01 * np.sin(index / 20))
+    cash = np.where(index < 250, 1.0, np.where(index < 500, 0.0, 3 / 11))
+    full_history._plot(
+        tmp_path / "plot.png", dates, traded, traded * 0.9,
+        load_config(), "fixture", 0, 1, None,
+        dynamic_exposure_values=dynamic,
+        dynamic_cash_slot_fractions=cash,
+    )
+
+    figure = figures[0]
+    main_ax, table_ax, histogram_ax = figure.axes[:3]
+    upper_line = next(line for line in main_ax.lines if line.get_label() == "Dynamic exposure")
+    cash_line = next(line for line in histogram_ax.lines if line.get_label().startswith("Cash slots"))
+    np.testing.assert_array_equal(cash_line.get_ydata(), cash)
+    np.testing.assert_array_equal(cash_line.get_xdata(), np.asarray(dates, dtype="datetime64[D]"))
+    assert cash_line.get_drawstyle() == "steps-post"
+    assert cash_line.get_color() == upper_line.get_color()
+    assert histogram_ax.get_ylim() == pytest.approx((-0.015, 1.015))
+    major_ticks = [
+        tick for tick in histogram_ax.yaxis.get_major_ticks()
+        if -0.015 <= tick.get_loc() <= 1.015
+    ]
+    minor_ticks = [
+        tick for tick in histogram_ax.yaxis.get_minor_ticks()
+        if -0.015 <= tick.get_loc() <= 1.015
+    ]
+    np.testing.assert_allclose(
+        [tick.get_loc() for tick in major_ticks], np.linspace(0, 1, 11),
+        atol=1e-15,
+    )
+    np.testing.assert_allclose(
+        [tick.get_loc() for tick in minor_ticks], np.arange(0.05, 1, 0.1),
+    )
+    assert all(tick.gridline.get_visible() for tick in major_ticks + minor_ticks)
+
+    paired = [artist for artist in table_ax.artists if isinstance(artist, AnnotationBbox)]
+    assert len(paired) == 3 * len(full_history.REPORT_YEARS)
+    assert isinstance(paired[0].offsetbox, HPacker)
+    texts = paired[0].offsetbox.get_children()
+    assert all(isinstance(text, TextArea) for text in texts)
+    expected_black = full_history._period_metrics(traded, 20)[0]
+    expected_blue = full_history._period_metrics(dynamic, 20)[0]
+    assert [text.get_text() for text in texts] == [
+        f"{expected_black:.2f}", " / ", f"{expected_blue:.2f}"
+    ]
+    assert [text.get_children()[0].get_color() for text in texts] == [
+        "black", "black", upper_line.get_color()
+    ]
+    annual_text = paired[1].offsetbox.get_children()[-1].get_text()
+    assert annual_text == f"{full_history._period_metrics(dynamic, 20)[1] * 100:.1f}%"
+    renderer = figure.canvas.get_renderer()
+    assert all(
+        artist.get_window_extent(renderer).width
+        < table_ax.tables[0][1, 1].get_window_extent(renderer).width
+        for artist in paired
+    )
 
 
 @pytest.mark.parametrize(("train_score", "score_label"), [(0.85714, "0.857"), (0.0, "0.000")])
@@ -1488,10 +1657,20 @@ def test_fill_quote_does_not_filter_traded_eligibility_or_authorize_bh_purchase(
             return original_rebalance_bh(cash, shares, symbols, prices, cost_rate)
 
         monkeypatch.setattr(full_history, "_rebalance_fractional_bh", capture_bh)
+    report_stem = "long-aaaaaaaaaaaaaaaa-seed-1-epoch-00001.pt__inverse-bbbbbbbbbbbbbbbb-seed-2-epoch-00002.pt"
     report = full_history.report_full_history(
-        panel, _report_config(), None, tmp_path, "fixture", 0, 1
+        panel,
+        _report_config(),
+        None,
+        tmp_path,
+        "fixture",
+        0,
+        1,
+        report_stem=report_stem,
     )
     assert report["status"] == "completed"
+    assert report["plot"] == f"{report_stem}.png"
+    assert report["data"] == f"{report_stem}.json"
     symbol = f"S{column:02d}"
     assert traded_targets
     assert symbol in traded_targets[0]
@@ -1613,6 +1792,32 @@ def test_vectorized_builder_rejects_invalid_history_and_warmup(history_panel):
         with pytest.raises(MarketDataError, match="invalid explicit eligibility"):
             full_history._vectorized_monthly_decision(panel, index, 252, eligible)
     full_history._vectorized_monthly_decision(panel, 503, 252, ("S01",))
+
+
+def test_vectorized_builder_matches_scalar_inverse_price_features(history_panel):
+    pseudo = PseudoPricePanel.from_inverse_returns(history_panel)
+    index = 503
+    eligible = ("S00", "S01", "S02")
+
+    scalar = build_monthly_decision(
+        history_panel,
+        index,
+        252,
+        eligible_symbols=eligible,
+        feature_prices=pseudo.prices,
+    )
+    vectorized = full_history._vectorized_monthly_decision(
+        history_panel,
+        index,
+        252,
+        eligible,
+        feature_prices=pseudo.prices,
+    )
+
+    assert scalar.eligible_symbols == vectorized.eligible_symbols
+    np.testing.assert_allclose(
+        vectorized.feature_tensor, scalar.feature_tensor, rtol=1e-12, atol=1e-12
+    )
 
 
 def test_shared_inputs_reuse_daily_features_without_caching_portfolio_state(

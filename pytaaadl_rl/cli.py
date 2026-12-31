@@ -94,6 +94,34 @@ def build_parser() -> argparse.ArgumentParser:
     _artifact_run_args(report)
     report.set_defaults(handler=_report)
 
+    exposure = commands.add_parser(
+        "exposure-feasibility",
+        help="run the preregistered dual-score exposure feasibility study",
+    )
+    exposure.add_argument("--long-run", required=True, type=Path)
+    exposure.add_argument("--inverse-run", required=True, type=Path)
+    exposure.add_argument("--output-root", type=Path)
+    exposure.set_defaults(handler=_exposure_feasibility)
+
+    exposure_sweep = commands.add_parser(
+        "exposure-sweep",
+        help="run a Cartesian sweep from long and inverse checkpoint CSV catalogs",
+    )
+    exposure_sweep.add_argument("--long-root", required=True, type=Path)
+    exposure_sweep.add_argument("--inverse-root", required=True, type=Path)
+    exposure_sweep.add_argument("--long-catalog", required=True, type=Path)
+    exposure_sweep.add_argument("--inverse-catalog", required=True, type=Path)
+    exposure_sweep.add_argument("--output-root", required=True, type=Path)
+    exposure_sweep.set_defaults(handler=_exposure_sweep)
+
+    exposure_replot = commands.add_parser(
+        "exposure-replot", help="refresh completed exposure-sweep plots without changing curves",
+    )
+    exposure_replot.add_argument("--long-root", required=True, type=Path)
+    exposure_replot.add_argument("--inverse-root", required=True, type=Path)
+    exposure_replot.add_argument("--output-root", required=True, type=Path)
+    exposure_replot.set_defaults(handler=_exposure_replot)
+
     samples = commands.add_parser(
         "sample-configs", help="create reproducible sampled concrete configurations"
     )
@@ -196,6 +224,39 @@ def _recommend(args: argparse.Namespace) -> dict[str, Any]:
 
 def _report(args: argparse.Namespace) -> dict[str, Any]:
     return report_run(args.artifact_root, args.run_id)
+
+
+def _exposure_feasibility(args: argparse.Namespace) -> dict[str, Any]:
+    from .exposure_experiment import run_dual_exposure_feasibility
+
+    return run_dual_exposure_feasibility(
+        args.long_run,
+        args.inverse_run,
+        output_root=args.output_root,
+    )
+
+
+def _exposure_sweep(args: argparse.Namespace) -> dict[str, Any]:
+    from .exposure_experiment import (
+        read_checkpoint_catalog,
+        run_dual_exposure_sweep,
+    )
+
+    return run_dual_exposure_sweep(
+        args.long_root,
+        args.inverse_root,
+        read_checkpoint_catalog(args.long_catalog),
+        read_checkpoint_catalog(args.inverse_catalog),
+        output_root=args.output_root,
+    )
+
+
+def _exposure_replot(args: argparse.Namespace) -> dict[str, Any]:
+    from .exposure_experiment import replot_dual_exposure_sweep
+
+    return replot_dual_exposure_sweep(
+        args.output_root, args.long_root, args.inverse_root,
+    )
 
 
 def _sample_configs(args: argparse.Namespace) -> dict[str, Any]:

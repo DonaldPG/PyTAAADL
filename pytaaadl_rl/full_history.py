@@ -31,6 +31,7 @@ SPLIT_COLORS = {
     "validation": "#B9E2F5",
     "validation_context": "#63B3D7",
 }
+DYNAMIC_EXPOSURE_COLOR = "#0072B2"
 
 
 def _repair_price_history(prices: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
@@ -244,18 +245,28 @@ def _eligible_symbols(
 def _vectorized_monthly_decision(
     panel: MarketPanel, decision_index: int, lookback: int,
     eligible: tuple[str, ...],
+    *, feature_prices: np.ndarray | None = None,
 ) -> MonthlyDecision:
+    price_matrix = panel.adjusted_close if feature_prices is None else np.asarray(
+        feature_prices, dtype=np.float64
+    )
+    start = decision_index - (lookback - 1 + 252)
     if (
         lookback < 1 or decision_index + 1 >= len(panel.dates)
         or len(set(eligible)) != len(eligible)
         or any(symbol not in panel.symbols for symbol in eligible)
         or not contiguous_history_eligible(panel, decision_index, lookback)
+        or price_matrix.shape != panel.shape
     ):
         raise MarketDataError("invalid explicit eligibility for monthly decision")
     columns = [panel.symbols.index(symbol) for symbol in eligible]
-    start = decision_index - (lookback - 1 + 252)
+    history_matrix = price_matrix[start : decision_index + 1]
+    if np.any(np.isinf(history_matrix)) or np.any(
+        np.isfinite(history_matrix) & (history_matrix <= 0)
+    ):
+        raise MarketDataError("invalid feature prices for monthly decision")
     history = np.ascontiguousarray(
-        panel.adjusted_close[start : decision_index + 1][:, columns].T
+        history_matrix[:, columns].T
     )
     invalid = ~np.all(np.isfinite(history) & (history > 0), axis=1)
     if invalid.any():
@@ -367,7 +378,7 @@ def _risk_metrics(values: np.ndarray) -> RiskMetrics:
 
 def _period_metrics(values: np.ndarray, years: int) -> tuple[float | None, float | None, float | None]:
     periods = years * 252
-    if len(values) <= periods:
+    if len(values) <= periods or not np.isfinite(values[-periods - 1:]).all():
         return None, None, None
     metrics = _risk_metrics(values[-periods - 1:])
     annual = (1.0 + metrics["profit"]) ** (1.0 / years) - 1.0
@@ -607,6 +618,9 @@ def _plot(
     probability_history: Sequence[tuple[date, Mapping[str, float]]] = (),
     target_horizon_sessions: int | None = None,
     target_threshold_percent: float | None = None,
+    dynamic_exposure_values: Sequence[float | None] | None = None,
+    dynamic_exposure_label: str | None = None,
+    dynamic_cash_slot_fractions: Sequence[float | None] | None = None,
     json_path: Path | None = None,
     beat_bh_period_percent: float | None = None,
     train_score: float | None = None,
@@ -621,6 +635,7 @@ def _plot(
     import matplotlib.dates as mdates
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
+    from matplotlib.offsetbox import AnnotationBbox, HPacker, TextArea
     from matplotlib.transforms import Bbox, blended_transform_factory
 
     fig = Figure(figsize=(16, 12))
@@ -638,6 +653,32 @@ def _plot(
         plot_dates, plot_traded, color="black",
         label=f"Best calibration (epoch {epoch})" if development is not None else "Traded",
     )
+    plot_dynamic_exposure: np.ndarray | None = None
+    if dynamic_exposure_values is not None:
+        if len(dynamic_exposure_values) != len(dates):
+            raise MarketDataError("dynamic exposure values do not match report dates")
+        plot_dynamic_exposure = np.asarray(
+            [
+                np.nan if value is None else float(value) * scale
+                for value in dynamic_exposure_values
+            ],
+            dtype=np.float64,
+        )
+        observed_dynamic = plot_dynamic_exposure[np.isfinite(plot_dynamic_exposure)]
+        if (
+            observed_dynamic.size == 0
+            or not np.isfinite(observed_dynamic).all()
+            or np.any(observed_dynamic <= 0)
+        ):
+            raise MarketDataError("dynamic exposure values must be finite and positive")
+        ax.plot(
+            plot_dates,
+            plot_dynamic_exposure,
+            color=DYNAMIC_EXPOSURE_COLOR,
+            linestyle="-.",
+            linewidth=1.8,
+            label=dynamic_exposure_label or "Dynamic exposure",
+        )
     if development is not None:
         ax.plot(
             plot_dates, development * scale, color="blue", linestyle="--",
@@ -702,6 +743,8 @@ def _plot(
             fontsize=ax.title.get_fontsize(),
         )
     plotted = [plot_traded, plot_bh, *(history * scale for history in other_histories)]
+    if plot_dynamic_exposure is not None:
+        plotted.append(plot_dynamic_exposure[np.isfinite(plot_dynamic_exposure)])
     if development is not None:
         plotted.append(development * scale)
     if best_beat_bh is not None:
@@ -720,6 +763,7 @@ def _plot(
         return f"{scaled:.1f}%" if percent else f"{scaled:.2f}"
 
     rows = []
+    dynamic_table_pairs: list[tuple[int, int, str, str]] = []
     for years in REPORT_YEARS:
         def display(values: np.ndarray) -> list[str]:
             sharpe, annual, drawdown = _period_metrics(values, years)
@@ -730,6 +774,9 @@ def _plot(
             ]
 
         row = [f"{years}y", *display(traded)]
+        if plot_dynamic_exposure is not None:
+            for column, dynamic_text in enumerate(display(plot_dynamic_exposure), start=1):
+                dynamic_table_pairs.append((len(rows) + 1, column, row[column], dynamic_text))
         if development is not None:
             row.extend(display(development))
         if best_beat_bh is not None:
@@ -738,6 +785,14 @@ def _plot(
         rows.append(row)
     table_ax = fig.add_axes((0.08, 0.115, 0.84, 0.19))
     table_ax.axis("off")
+    if plot_dynamic_exposure is not None:
+        table_ax.text(
+            0, 1.04, "Traded / ", transform=table_ax.transAxes, fontsize=9,
+        )
+        table_ax.text(
+            0.065, 1.04, "Dynamic exposure (blue); BH unchanged",
+            transform=table_ax.transAxes, fontsize=9, color=DYNAMIC_EXPOSURE_COLOR,
+        )
     table = table_ax.table(
         cellText=rows,
         colLabels=(
@@ -856,6 +911,27 @@ def _plot(
             f"{config.strategy.minimum_selection_probability:g}"
         ),
     )
+    if dynamic_cash_slot_fractions is not None:
+        if plot_dynamic_exposure is None:
+            raise MarketDataError("cash-slot history requires dynamic exposure values")
+        if len(dynamic_cash_slot_fractions) != len(dates):
+            raise MarketDataError("cash-slot fractions do not match report dates")
+        cash_fractions = np.asarray([
+            np.nan if value is None else float(value)
+            for value in dynamic_cash_slot_fractions
+        ])
+        observed_cash = cash_fractions[~np.isnan(cash_fractions)]
+        if (
+            not observed_cash.size or not np.isfinite(observed_cash).all()
+            or np.any((observed_cash < 0) | (observed_cash > 1))
+        ):
+            raise MarketDataError("cash-slot fractions must be finite and in [0, 1]")
+        histogram_ax.plot(
+            plot_dates, cash_fractions, color=DYNAMIC_EXPOSURE_COLOR,
+            drawstyle="steps-post", linewidth=1.5, zorder=4, clip_on=False,
+            label="Cash slots (0 = 0%, 1 = 100%)",
+        )
+    histogram_ax.set_ylim(-0.015, 1.015)
     histogram_ax.legend(loc="upper left", fontsize=5, framealpha=0.7)
     ax.tick_params(axis="x", labelbottom=False)
 
@@ -870,6 +946,22 @@ def _plot(
         "\n".join(footer_lines), fontsize=8, va="top", fontfamily="monospace",
     )
     canvas.draw()
+    for row_index, column, black_text, blue_text in dynamic_table_pairs:
+        cell = table[row_index, column]
+        cell.get_text().set_text("")
+        pair = HPacker(
+            children=[
+                TextArea(black_text, textprops={"color": "black", "size": 9}),
+                TextArea(" / ", textprops={"color": "black", "size": 9}),
+                TextArea(blue_text, textprops={"color": DYNAMIC_EXPOSURE_COLOR, "size": 9}),
+            ],
+            align="center", pad=0, sep=0,
+        )
+        table_ax.add_artist(AnnotationBbox(
+            pair,
+            (cell.get_x() + cell.get_width() / 2, cell.get_y() + cell.get_height() / 2),
+            xycoords=table_ax.transAxes, frameon=False, pad=0,
+        ))
     footer_box = footer.get_window_extent(canvas.get_renderer())
     available_width = 0.84 * fig.bbox.width
     available_height = 0.09 * fig.bbox.height
@@ -1344,17 +1436,75 @@ def report_full_history(
     panel: MarketPanel, config: ExperimentConfig, trainer: ReinforceTrainer,
     run_dir: Path, run_id: str, seed: int, epoch: int,
     *, prepared_inputs: _FullHistoryInputs | None = None, render_plot: bool | str = True,
+    report_stem: str | None = None,
+    precomputed_result: Mapping[str, Any] | None = None,
     split_overlay: tuple[
         Sequence[date], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     ] | None = None,
     target_threshold_percent: float | None = None,
+    dynamic_exposure_values: Mapping[date, float] | None = None,
+    dynamic_exposure_label: str | None = None,
+    dynamic_exposure_fit_end_year: int | None = None,
+    dynamic_cash_slot_fractions: Mapping[date, float] | None = None,
 ) -> dict[str, Any]:
-    result = _simulate_full_history(
-        panel, config, trainer, seed, epoch, prepared_inputs=prepared_inputs,
-        target_threshold_percent=target_threshold_percent,
-    )
+    if precomputed_result is None:
+        result = _simulate_full_history(
+            panel, config, trainer, seed, epoch, prepared_inputs=prepared_inputs,
+            target_threshold_percent=target_threshold_percent,
+        )
+    else:
+        result = dict(precomputed_result)
+        if result.get("status") != "completed":
+            raise MarketDataError("precomputed full-history report is not completed")
+        if result.get("seed") != seed or result.get("selected_epoch") != epoch:
+            raise MarketDataError("precomputed full-history report has the wrong checkpoint")
+        report_dates = result.get("dates")
+        if (
+            not isinstance(report_dates, list)
+            or not report_dates
+            or report_dates[-1] != panel.dates[-1].isoformat()
+            or len(result.get("traded_values", ())) != len(report_dates)
+            or len(result.get("bh_values", ())) != len(report_dates)
+        ):
+            raise MarketDataError(
+                "precomputed full-history report does not match the panel date range"
+            )
     if result["status"] != "completed":
         return result
+    if dynamic_exposure_values is not None:
+        if dynamic_exposure_fit_end_year is None:
+            raise MarketDataError("dynamic exposure fit end year is required")
+        report_dates = [date.fromisoformat(value) for value in result["dates"]]
+        aligned_values = [
+            (
+                float(dynamic_exposure_values[value])
+                if value in dynamic_exposure_values else None
+            )
+            for value in report_dates
+        ]
+        if any(value is not None and (not np.isfinite(value) or value <= 0)
+               for value in aligned_values):
+            raise MarketDataError("dynamic exposure values must be finite and positive")
+        result["dynamic_exposure_values"] = aligned_values
+        result["dynamic_exposure_label"] = dynamic_exposure_label or "Dynamic exposure"
+        result["dynamic_exposure_fit_end_year"] = dynamic_exposure_fit_end_year
+        result["dynamic_exposure_exploratory_full_history"] = True
+    if dynamic_cash_slot_fractions is not None:
+        if "dynamic_exposure_values" not in result:
+            raise MarketDataError("cash-slot history requires dynamic exposure values")
+        cash_values = [
+            (
+                float(dynamic_cash_slot_fractions[date.fromisoformat(value)])
+                if date.fromisoformat(value) in dynamic_cash_slot_fractions else None
+            )
+            for value in result["dates"]
+        ]
+        if any(
+            value is not None and (not np.isfinite(value) or not 0 <= value <= 1)
+            for value in cash_values
+        ):
+            raise MarketDataError("cash-slot fractions must be finite and in [0, 1]")
+        result["dynamic_cash_slot_fractions"] = cash_values
     train_score = result["train_score"]
     score = result["beat_bh_percent"]
     beat_bh_period_percent = result["beat_BH_pct"]
@@ -1366,7 +1516,15 @@ def report_full_history(
         train_score > config.artifacts.score_min_train_score
         if render_plot == "score" else render_plot is True
     )
-    stem = f"full-history-seed-{seed}-epoch-{epoch:05d}"
+    if report_stem is not None and (
+        not report_stem
+        or any(
+            not (character.isascii() and (character.isalnum() or character in "-_."))
+            for character in report_stem
+        )
+    ):
+        raise MarketDataError("full-history report stem must be a safe filename stem")
+    stem = report_stem or f"full-history-seed-{seed}-epoch-{epoch:05d}"
     if plot_created:
         _plot(
             run_dir / f"{stem}.png", dates, traded_array, bh_array,
@@ -1380,6 +1538,11 @@ def report_full_history(
             ],
             target_horizon_sessions=config.strategy.horizon_sessions,
             target_threshold_percent=target_threshold_percent,
+            dynamic_exposure_values=(
+                result.get("dynamic_exposure_values")
+            ),
+            dynamic_exposure_label=result.get("dynamic_exposure_label"),
+            dynamic_cash_slot_fractions=result.get("dynamic_cash_slot_fractions"),
             beat_bh_period_percent=beat_bh_period_percent,
             train_score=train_score,
             holdings=(
