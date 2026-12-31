@@ -1,6 +1,7 @@
 # Learnable exposure experiment: implementation, analysis, and closeout
 
 Dates: 2026-12-28 through 2026-12-30
+Updated: 2026-12-31 with the separate dual-score follow-up below.
 
 ## Scope
 
@@ -231,3 +232,92 @@ Before closeout:
 - generated comparison CSVs were inspected for the selected seed and epoch.
 
 No locked-holdout run was approved or used.
+
+## 2026-12-31 follow-up: separate dual-score exposure experiment
+
+The negative conclusion above remains unchanged. Subsequent implementation
+belongs to `experiment/dual-long-inverse-exposure`, not the closed
+`experiment/learnable-exposure` approach. The main worktree carries these
+session notes and the new plan, not a merge of either experiment's source.
+
+### Completed implementation and reporting
+
+Source commit
+[`e6ec010`](https://github.com/DonaldPG/PyTAAADL/commit/e6ec010)
+adds a separate controller over frozen long/inverse stock-model scores:
+
+- `exposure-feasibility` runs paired-score development diagnostics;
+- `exposure-sweep` runs the Cartesian product of explicit checkpoint catalogs;
+  and
+- `exposure-replot` refreshes completed pair reports without changing their
+  saved monetary curves. When cash-slot histories are absent, it reconstructs
+  decisions and checks account values against the originals before updating.
+
+Only ordinary long stocks and cash are executed. Inverse-model outputs are
+evidence, not short trades. The controller uses 18 same-date aggregate
+features, fit-only normalization, and cumulative-logit predictions for 0
+through 11 requested stock slots. Raw medians are retained, but the
+cross-sectional z-scores alone do not measure changes against previous months.
+There is no implemented rolling-history calibration or explicit bullish
+policy preference yet.
+
+The completed frozen-catalog sweep contains 17 long models x 10 inverse models:
+170 full-history PNGs covering 6,279 observations from 2002-01-02 through
+2026-12-04. Outputs remain external under
+`pyTAAA_runs/dual-long-inverse-exposure-pairwise`. Both checkpoint filenames
+and run identities appear in the pair-specific report names. Cached original
+long-only and BH arrays were preserved and checked against the source reports.
+These holdout-inclusive plots are retrospective exploration, not independent
+out-of-sample or holdout evidence.
+
+The accepted plot format reuses the main-style account-value subplot,
+clipped-logit histogram, and statistics table. It adds:
+
+- a blue dynamic-exposure account-value curve;
+- a matching blue actual post-fill cash-slot fraction below;
+- black original / blue dynamic Sharpe, annual-return, and average-drawdown
+  values in the Traded cells, while BH cells retain their original meaning;
+  and
+- daily cash-slot arrays in JSON and adjacent monthly-decision CSVs.
+
+Cash-slot fraction means unfilled slots divided by 11, not the dollar cash
+weight or integer-share remainders in occupied slots. It changes on fill dates.
+The final user-approved lower-subplot limits are `[-0.015, 1.015]`, with the
+existing major/minor grid positions at 0.1/0.05 intervals unchanged.
+
+On 2026-12-31, a metadata/file-count check found all 170 primary PNGs and
+rendering version 2 in every pair manifest and the sweep manifest. This is
+not a new full numerical audit or proof that existing PNGs use the latest
+axis padding. The earlier agent-started regeneration was stopped on request;
+subsequent manual regeneration was left to the user. No regeneration was
+started for this summary/publication task.
+
+### Proposed next experiment, not completed code
+
+The
+[temporal score scaling and exposure-policy plan](../plans/2026-12-31__temporal-score-scaling-and-exposure-policy-plan.md)
+specifies a configurable two-year rolling reference, with one/three-year
+alternatives, causal warm-up, nine new temporal features, and a separately
+tested optional upper-target-quantile preference. A one-pair four-arm pilot is
+the initial gate. The required final reporting phase is all 170 frozen pairs,
+with full-date-range plots, explicit unavailable warm-up spans, and audited
+artifacts. Neither temporal features nor that changed-policy sweep has run.
+
+No evidence here establishes the combined goal of similar/better neutral and
+bull participation plus better bear protection. Fewer cash slots or a better
+looking exploratory chart is not sufficient. Freeze financial tolerances and
+execution budget before candidate evaluation; the earlier small-pilot cost
+estimate excluded the expanded 170-pair phase.
+
+### Follow-up validation
+
+- Changed experiment and test Python files compiled.
+- The focused exposure, exposure-experiment, full-history, and operations
+  suite passed: **166 tests**.
+- The plot regression covers cash fractions of both 0 and 1, the approved
+  padded limits, unchanged grid positions, and paired colored statistics.
+- Staged whitespace checks passed; generated models, quote stores, and run
+  artifacts were not included in the source commit.
+- No stock-model training or independent locked-holdout evaluation was run.
+  The full suite was not rerun; an earlier broader run identified the missing
+  `configs/rl-experiment-rsp7.toml` fixture in this worktree.
