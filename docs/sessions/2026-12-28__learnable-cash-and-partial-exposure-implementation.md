@@ -1,6 +1,7 @@
 # Learnable cash and partial-portfolio exposure implementation
 
 Date: 2026-12-28
+Updated: 2026-12-31 with the separate dual-score implementation follow-up.
 
 ## Scope
 
@@ -282,3 +283,82 @@ Only 5 of 500 paired checkpoints passed every preregistered guardrail.
 
 The consolidated negative-result analysis and follow-up recommendation are in
 [Learnable exposure experiment closeout](./2026-12-28-to-12-30__learnable-exposure-experiment-closeout.md).
+
+## 2026-12-31 implementation follow-up: frozen dual-model scores
+
+The subsequent work is a separate implementation on
+`experiment/dual-long-inverse-exposure`, recorded in
+[`e6ec010`](https://github.com/DonaldPG/PyTAAADL/commit/e6ec010).
+It does not alter the historical learned-head result above, train new stock
+models, or merge experiment source into `main`. Identical updated session
+summaries and the temporal-policy plan are maintained in both worktrees.
+
+### Added code and interfaces
+
+- `pytaaadl_rl/exposure.py` aggregates 18 matched long/inverse score features,
+  builds fit-only return/drawdown ordinal targets, fits balanced cumulative
+  logistic classifiers, and decodes the modal requested slot count. Existing
+  stock ordering and equal conceptual slot budgets remain unchanged.
+- `pytaaadl_rl/exposure_experiment.py` loads and validates exact frozen
+  checkpoints, constructs score histories, purges cutoff-crossing outcomes,
+  simulates whole-share long/cash paths, and persists fit/report provenance.
+  It adds CSV catalog pairing, resumable sweep outputs, and reconstruction-
+  checked report regeneration.
+- `pytaaadl_rl/cli.py` exposes `exposure-feasibility`, `exposure-sweep`, and
+  `exposure-replot` through `python -m pytaaadl_rl.cli`.
+- `pytaaadl_rl/full_history.py` accepts dated dynamic-value and cash-slot
+  series, safe pair-specific filename stems, and verified cached original
+  reports. Plot-only regeneration preserves saved original/dynamic monetary
+  arrays and records rendering provenance separately.
+
+Raw long and inverse logits are independently standardized across matched
+eligible stocks each month; the aggregate normalizer is fitted only on the
+controller fit slice. This is not a rolling model-history calibration.
+Uniformly lowering inverse logits does not reliably express a preference
+for fewer cash slots because its cross-sectional z-scores are unchanged.
+
+### Accepted plotting behavior
+
+The full-history plot preserves the main-style layout and adds a blue
+dynamic-exposure curve. The histogram subplot overlays blue actual cash-slot
+fraction on the same numeric scale as clipped raw-logit bins. Slots empty
+because of exposure choice, qualification, or fill/affordability limits count
+as cash slots; residual dollars inside occupied slots do not.
+
+The Traded table cells display black original / blue dynamic statistics with
+matching trailing windows and formatting; BH cells are unchanged. Cash-slot
+history changes on fill dates and is saved in JSON, with monthly decisions
+in an adjacent CSV.
+
+The user initially requested limits `[-0.01, 1.01]`, then explicitly approved
+preserving their wider `[-0.015, 1.015]` edit. Code, test, and architecture
+notes now agree on the latter. Major/minor grid positions remain spaced by
+0.1/0.05. The regression includes both 0% and 100% cash-slot intervals.
+
+### Results, validation, and remaining work
+
+The original 17-long x 10-inverse sweep completed with 170 pair-specific
+full-history PNGs; checkpoint names are `.pt`, not `.ts`. A current check
+confirmed 170 PNGs and rendering version 2 in all pair/sweep manifests.
+The reporting range is 2002-01-02 through 2026-12-04, with 6,279 observations.
+These are retrospective exploratory reports, not locked-holdout evaluations.
+No generation or training command was started for this documentation update.
+
+Compilation passed, and the focused exposure, exposure-experiment,
+full-history, and operations tests passed **166/166** after aligning the
+approved axis limits. Whitespace checks passed. The full suite was not rerun;
+the known missing `configs/rl-experiment-rsp7.toml` fixture remains outside
+this change. Generated checkpoints, plots, quote data, and local parameter
+overrides remain outside Git.
+
+The
+[temporal score scaling and exposure-policy plan](../plans/2026-12-31__temporal-score-scaling-and-exposure-policy-plan.md)
+is documentation, not implemented functionality. Its configurable two-year
+history, nine additional features, upper-target-quantile preference, four-arm
+pilot, and required 170-pair changed-policy plot set still require the
+recorded implementation/execution gates. Completing the old sweep does not
+satisfy that future changed-policy experiment.
+
+See the
+[updated closeout follow-up](./2026-12-28-to-12-30__learnable-exposure-experiment-closeout.md)
+for interpretation, artifact status, and financial-evidence limitations.
